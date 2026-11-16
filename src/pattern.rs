@@ -29,6 +29,8 @@ pub fn aggregate(events: &[Event]) -> Vec<Pattern> {
     let mut patterns = HashMap::<String, Accumulator>::new();
 
     for event in events {
+        // A parsed timestamp is the real observation time; `observed_at` is the
+        // collection time, which is identical for every event of a run.
         let template = normalize(&event.message);
         let key = format!("{:?}:{template}", event.severity);
         let pattern_id = stable_id("pat", &key);

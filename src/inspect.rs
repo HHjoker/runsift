@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use crate::cli::{InspectArgs, InspectQuery};
-use crate::model::{Event, Manifest};
+use crate::model::{EVIDENCE_SCHEMA_VERSION, Event, Manifest};
 
 pub fn run(args: InspectArgs) -> Result<i32> {
     print_json(&query(&args.bundle, args.query)?)?;
@@ -17,8 +17,8 @@ pub fn run(args: InspectArgs) -> Result<i32> {
 pub(crate) fn query(bundle: &Path, query: InspectQuery) -> Result<Value> {
     let manifest: Manifest = serde_json::from_reader(open(bundle, "manifest.json")?)?;
     ensure!(
-        matches!(manifest.schema_version, 2 | 3),
-        "unsupported evidence schema {}",
+        (2..=EVIDENCE_SCHEMA_VERSION).contains(&manifest.schema_version),
+        "unsupported evidence schema {}, expected 2..={EVIDENCE_SCHEMA_VERSION}",
         manifest.schema_version
     );
 

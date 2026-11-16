@@ -18,8 +18,8 @@ and downstream AI concise, verifiable evidence of what happened.
 > [!IMPORTANT]
 > RunSift is at an early stage. Evidence schemas and command-line options may
 > change before `1.0`. The Rust library API is also experimental. RunSift
-> `0.5` writes evidence schema version `3` and diagnostic-context protocol
-> version `2`. Existing schema version `2` bundles remain readable.
+> `0.6` writes evidence schema version `4` and diagnostic-context protocol
+> version `2`. Existing schema version `2` and `3` bundles remain readable.
 
 ## Why RunSift?
 
@@ -75,6 +75,8 @@ local evidence bundle
 | Git context | Records repository, commit, branch, and changed files |
 | Dual output | Generates JSON/JSONL for tools and Markdown for humans |
 | CI compatibility | Returns the wrapped command's exit code |
+| Signal fidelity | A command killed by signal `N` exits as `128 + N`, not as a generic failure |
+| Retention control | `--keep failure` or `--keep never` skips writing a bundle for successful runs |
 
 These features are useful without an AI model. RunSift can be used purely as a
 failed-run organizer and log compactor.
@@ -112,6 +114,9 @@ Phase three turns that evidence into a controlled AI handoff:
 | Local adapter | Sends the generated prompt to an explicit local process over stdin |
 | OpenAI-compatible adapter | Supports Responses by default and Chat Completions as a compatibility mode |
 | Tool integration | Emits context as JSON on stdout for agents, CI, and custom tools |
+| Verifiable handoff | Records `context_sha256` and `prompt_sha256`, and writes the exact prompt that was sent |
+| Context reuse | `analyze` reuses the bundle's `ai/context.json`; `--rebuild-context` regenerates it |
+| Direct evidence lookup | `cite` prints the source bytes and text behind any evidence ID |
 
 ## Quick start
 
@@ -193,7 +198,9 @@ touch build/logs/application.log
 
 Everything after `--` is the original command. If CTest returns exit code `8`,
 RunSift writes the evidence bundle and also returns `8`, making it safe to use
-inside CI without hiding failures.
+inside CI without hiding failures. Add `--keep failure` to skip writing a
+bundle when the command succeeds, or `--keep never` when your CI system already
+stores logs, so storage does not grow with every green run.
 
 ### Capture a regular executable
 
@@ -246,6 +253,11 @@ GoogleTest works with its XML output:
   ./build/parser_tests --gtest_output=xml:build/gtest-results.xml
 ```
 
+A test report is imported only when it was modified during the run or within
+2 seconds before it started. Anything older is skipped and listed under
+`stale_inputs` in `manifest.json`, so a leftover XML file cannot pass itself off
+as this run's result.
+
 ASan, UBSan, and TSan findings written to stderr are detected automatically.
 Existing core dumps and debugger reports can be attached with `--core` and
 `--debugger-report`:
@@ -274,7 +286,9 @@ runsift context .runsift/runs/<run_id> --token-budget 8000
 For a historical case, pass `.runsift/cases/<case_id>` instead.
 
 This writes `ai/context.json` and `ai/prompt.md`. It is local-only and does not
-contact a model. For a machine-readable tool interface:
+contact a model. The context records a `context_sha256` covering its contents
+(but not the generation timestamp or token estimate), so a later reader can
+check that it was not edited. For a machine-readable tool interface:
 
 ```bash
 runsift context .runsift/runs/<run_id> --stdout
@@ -309,6 +323,25 @@ compatible server that only implements that endpoint. RunSift validates the
 returned JSON and refuses to write findings or hypotheses without citations to
 evidence selected into the context.
 
+`analyze` reuses the `ai/context.json` already in the bundle instead of
+rebuilding it, verifies its digest, and writes the exact prompt to
+`ai/prompt.sent.md` before the adapter starts. `ai/analysis.json` records
+`context_sha256`, `prompt_sha256`, and `prompt_file` alongside the analysis, so
+you can prove what the model was shown. Pass `--rebuild-context` to regenerate
+the context, for example after changing `--token-budget`.
+
+## Exit codes
+
+- `0`: the wrapped command succeeded;
+- otherwise the wrapped command's own exit code, unchanged;
+- `128 + N`: the command was killed by signal `N` (for example `137` for
+  `SIGKILL`);
+- `70`: RunSift itself failed (bad input, unreadable bundle, invalid analysis);
+- `2`: command-line usage error.
+
+`--keep` only controls whether a bundle is written; it never changes the exit
+code.
+
 ## Evidence bundle
 
 Live runs and historical cases use separate parent directories but share the
@@ -329,6 +362,7 @@ same downstream evidence interface:
     ├── ai/
     │   ├── context.json
     │   ├── prompt.md
+    │   ├── prompt.sent.md
     │   └── analysis.json
     ├── debugger/
     │   └── 000-lldb-backtrace.txt
@@ -356,9 +390,11 @@ same downstream evidence interface:
 
 Contains deterministic capture or import metadata:
 
+- `schema_version` (currently `4`) and any skipped `stale_inputs`;
 - `capture_mode` (`live` or `import`);
 - `run_id` for live evidence or `case_id` for historical evidence;
 - optional command, arguments, and exit code when a live command was captured;
+- optional `batch_id` and `test_id`;
 - processing and observed-log time ranges;
 - working directory;
 - optional Git commit, branch, and working-tree state for live capture;
@@ -374,6 +410,7 @@ Contains one structured event per line:
 ```json
 {
   "event_id": "evt_3adf68923eead391",
+  "seq": 0,
   "context": {
     "run_id": "run_ci_4821",
     "batch_id": "ci_4821",
@@ -394,6 +431,10 @@ Contains one structured event per line:
 }
 ```
 
+Events are ordered by parsed timestamp, then by observation time, then by
+`seq`, the collection order. Logs without timestamps therefore stay in file
+order instead of falling back to a hash of the event ID.
+
 Downstream findings should cite `event_id` instead of returning unverifiable
 natural-language claims.
 
@@ -412,8 +453,9 @@ becomes:
 invalid record length <num> at offset <num>
 ```
 
-Each pattern retains its count, severity, first and last observation times, and
-representative event IDs.
+Each pattern retains its count, severity, first and last observation times
+(taken from event timestamps when the log has them), and representative event
+IDs.
 
 ### `summary.md`
 
@@ -438,7 +480,22 @@ Provides a directly readable report containing:
   reports.
 - `ai/context.json` and `ai/prompt.md` contain the local, budgeted model handoff;
   `ai/analysis.json` is created only after an explicit adapter call and
-  citation validation.
+  citation validation; `ai/prompt.sent.md` is the exact prompt the adapter
+  received.
+
+### `cite`: read evidence in context
+
+Every ID in a bundle can be resolved back to the bytes that produced it:
+
+```bash
+runsift cite .runsift/runs/<run_id> evt_3adf68923eead391
+runsift cite .runsift/runs/<run_id> evt_3adf68923eead391 --json
+```
+
+The output names the source file and byte range, then prints the original text
+(redacted like the rest of the bundle). It resolves event, pattern, test,
+sanitizer, core-dump, debugger-report, and run IDs, and `--max-chars` widens or
+narrows the window.
 
 ## spdlog compatibility
 
@@ -572,6 +629,8 @@ require replacing spdlog or modifying C++ business logic.
   streaming, conversation state, or provider-specific tool calls.
 - The JSON stdout interface is available; a dedicated MCP server is not yet
   implemented.
+- Windows builds, but CI and the integration tests currently assume a POSIX
+  shell.
 - RunSift validates evidence IDs and response shape, but cannot prove that a
   model's interpretation is logically correct.
 - RunSift never modifies source code.
@@ -609,6 +668,9 @@ require replacing spdlog or modifying C++ business logic.
 - [x] Local-model and OpenAI-compatible adapters
 - [x] Machine-readable CLI tool interface (`context --stdout`)
 - [x] Required evidence citations in analysis results
+- [x] Recorded context and prompt provenance for every analysis
+- [x] `cite` for resolving evidence back to source bytes
+- [x] Signal-accurate exit codes and `--keep` retention control
 - [ ] Dedicated MCP server
 
 ### Phase four: historical incident evidence — current

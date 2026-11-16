@@ -9,7 +9,7 @@ use std::thread;
 use chrono::{DateTime, Utc};
 use runsift::ai::{
     ANALYSIS_PROTOCOL, AnalysisFinding, AnalysisResult, AnalysisSeverity, EvidenceBundle,
-    build_context, validate_analysis,
+    build_context, context_digest, validate_analysis, verify_context_digest,
 };
 use runsift::model::{
     CaptureMode, CommandResult, CorrelationContext, CrashEvidence, Event, EvidenceRef, Manifest,
@@ -42,6 +42,7 @@ fn create_bundle(label: &str) -> PathBuf {
     };
     let event = Event {
         event_id: "evt_bad_length".to_owned(),
+        seq: 0,
         context: correlation.clone(),
         observed_at: timestamp(),
         timestamp: Some(timestamp()),
@@ -68,7 +69,7 @@ fn create_bundle(label: &str) -> PathBuf {
         representative_event_ids: vec![event.event_id.clone()],
     };
     let manifest = Manifest {
-        schema_version: 2,
+        schema_version: 3,
         capture_mode: CaptureMode::Live,
         run_id: correlation.run_id.clone(),
         case_id: None,
@@ -98,6 +99,7 @@ fn create_bundle(label: &str) -> PathBuf {
         core_dump_count: 0,
         debugger_report_count: 0,
         log_profile: None,
+        stale_inputs: Vec::new(),
         artifacts: vec!["events.jsonl".to_owned(), "patterns.json".to_owned()],
     };
     write_json(&directory.join("manifest.json"), &manifest);
@@ -197,6 +199,7 @@ fn omits_lower_priority_evidence_when_the_budget_is_full() {
     for index in 0..80 {
         bundle.events.push(Event {
             event_id: format!("evt_warning_{index:03}"),
+            seq: index,
             context: CorrelationContext {
                 run_id: "run_demo".to_owned(),
                 ..Default::default()
@@ -323,7 +326,7 @@ fn existing_analysis_is_rejected_before_an_adapter_is_started() {
         marker.to_str().unwrap(),
     ]);
 
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(70));
     assert!(!marker.exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
 
@@ -406,6 +409,139 @@ fn openai_adapter_uses_responses_endpoint_and_validates_output() {
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["store"], false);
     assert_eq!(body["text"]["format"]["type"], "json_schema");
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn context_digest_is_stable_and_detects_an_edited_context() {
+    let directory = create_bundle("ai-digest");
+    let bundle = EvidenceBundle::load(&directory).unwrap();
+    let context = build_context(&bundle, 8_000).unwrap();
+    let rebuilt = build_context(&bundle, 8_000).unwrap();
+
+    assert_eq!(context.context_sha256.len(), 64);
+    assert_eq!(context.context_sha256, rebuilt.context_sha256);
+    assert_eq!(context.context_sha256, context_digest(&context).unwrap());
+    verify_context_digest(&context).unwrap();
+
+    let mut edited = context.clone();
+    edited.facts[0]
+        .statement
+        .push_str(" edited after generation");
+    assert!(verify_context_digest(&edited).is_err());
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn analyze_reuses_the_recorded_context_and_records_provenance() {
+    let directory = create_bundle("ai-reuse");
+    let bundle_path = directory.to_str().unwrap();
+    assert!(runsift(&["context", bundle_path]).status.success());
+
+    let stored: Value =
+        serde_json::from_slice(&fs::read(directory.join("ai/context.json")).unwrap()).unwrap();
+    let digest = stored["context_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(digest.len(), 64);
+
+    let analysis = valid_analysis().to_string();
+    let output = runsift(&[
+        "analyze",
+        bundle_path,
+        "local",
+        "--",
+        "sh",
+        "-c",
+        &format!("printf '%s' '{analysis}'"),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let envelope: Value =
+        serde_json::from_slice(&fs::read(directory.join("ai/analysis.json")).unwrap()).unwrap();
+    assert_eq!(envelope["context_sha256"], digest);
+    assert_eq!(envelope["prompt_file"], "ai/prompt.sent.md");
+    let prompt_digest = envelope["prompt_sha256"].as_str().unwrap();
+    assert_eq!(prompt_digest.len(), 64);
+
+    let sent = fs::read_to_string(directory.join("ai/prompt.sent.md")).unwrap();
+    let generated = fs::read_to_string(directory.join("ai/prompt.md")).unwrap();
+    // The recorded context is reused byte for byte, so the prompt the adapter
+    // received is exactly the one `context` published.
+    assert_eq!(sent, generated);
+    assert!(sent.contains(&format!("\"context_sha256\": \"{digest}\"")));
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn analyze_refuses_a_context_that_no_longer_matches_its_digest() {
+    let directory = create_bundle("ai-tamper");
+    let bundle_path = directory.to_str().unwrap();
+    assert!(runsift(&["context", bundle_path]).status.success());
+
+    let mut stored: Value =
+        serde_json::from_slice(&fs::read(directory.join("ai/context.json")).unwrap()).unwrap();
+    stored["facts"][0]["statement"] = json!("A statement nobody can verify from the bundle.");
+    fs::write(
+        directory.join("ai/context.json"),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+
+    let marker = directory.join("adapter-started");
+    let output = runsift(&[
+        "analyze",
+        bundle_path,
+        "local",
+        "--",
+        "/usr/bin/touch",
+        marker.to_str().unwrap(),
+    ]);
+
+    assert_eq!(output.status.code(), Some(70));
+    assert!(!marker.exists());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("context_sha256"), "{message}");
+    assert!(message.contains("--rebuild-context"), "{message}");
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn schema_two_bundles_load_with_a_backfilled_event_sequence() {
+    let directory = create_bundle("ai-schema2");
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+    manifest["schema_version"] = json!(2);
+    write_json(&directory.join("manifest.json"), &manifest);
+
+    let first: Value =
+        serde_json::from_slice(&fs::read(directory.join("events.jsonl")).unwrap()).unwrap();
+    let mut second = first.clone();
+    second["event_id"] = json!("evt_second");
+    second.as_object_mut().unwrap().remove("seq");
+    let mut first = first;
+    first.as_object_mut().unwrap().remove("seq");
+    fs::write(
+        directory.join("events.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let bundle = EvidenceBundle::load(&directory).unwrap();
+    assert_eq!(bundle.manifest.schema_version, 2);
+    assert_eq!(bundle.events.len(), 2);
+    assert_eq!(bundle.events[0].seq, 0);
+    assert_eq!(bundle.events[1].seq, 1);
 
     let _ = fs::remove_dir_all(directory);
 }

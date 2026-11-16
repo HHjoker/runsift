@@ -9,7 +9,9 @@ use crate::cli::ImportArgs;
 use crate::crash;
 use crate::diagnostics;
 use crate::logs;
-use crate::model::{CaptureMode, CorrelationContext, CrashEvidence, Manifest};
+use crate::model::{
+    CaptureMode, CorrelationContext, CrashEvidence, EVIDENCE_SCHEMA_VERSION, Manifest,
+};
 use crate::pattern;
 use crate::profile::LogProfile;
 use crate::report;
@@ -143,10 +145,14 @@ fn build_bundle(
         sources.push(imported.summary);
     }
 
+    for (index, event) in events.iter_mut().enumerate() {
+        event.seq = index as u64;
+    }
     events.sort_by(|left, right| {
         left.timestamp
             .unwrap_or(left.observed_at)
             .cmp(&right.timestamp.unwrap_or(right.observed_at))
+            .then_with(|| left.seq.cmp(&right.seq))
             .then_with(|| left.source.cmp(&right.source))
             .then_with(|| left.evidence.byte_start.cmp(&right.evidence.byte_start))
             .then_with(|| left.event_id.cmp(&right.event_id))
@@ -188,7 +194,7 @@ fn build_bundle(
         .sum();
     let finished_at = Utc::now();
     let manifest = Manifest {
-        schema_version: 3,
+        schema_version: EVIDENCE_SCHEMA_VERSION,
         capture_mode: CaptureMode::Import,
         run_id: case_id.to_owned(),
         case_id: Some(case_id.to_owned()),
@@ -210,6 +216,7 @@ fn build_bundle(
         core_dump_count: crash_evidence.core_dumps.len(),
         debugger_report_count: crash_evidence.debugger_reports.len(),
         log_profile: profile.map(|value| value.name().to_owned()),
+        stale_inputs: Vec::new(),
         artifacts,
     };
     report::write_bundle(

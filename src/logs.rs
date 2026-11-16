@@ -22,7 +22,7 @@ static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SEVERITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:^|[\s\[])(trace|debug|info|warn|warning|err|error|critical|fatal)(?:[\]\s:]|$)",
+        r"(?i)(?:^|[\s\[=])(trace|debug|info|warn|warning|err|error|critical|fatal)(?:[\]\s:]|$)",
     )
     .unwrap()
 });
@@ -380,6 +380,7 @@ fn parse_event_bytes(
 
             Event {
                 event_id,
+                seq: 0,
                 context: options.context.clone(),
                 observed_at: options.observed_at,
                 timestamp: fields.timestamp,
@@ -584,4 +585,15 @@ pub fn stable_id(prefix: &str, value: &str) -> String {
         let _ = write!(short, "{byte:02x}");
     }
     format!("{prefix}_{short}")
+}
+
+/// Full SHA-256 of a value as lowercase hex.
+pub fn digest_hex(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut full = String::with_capacity(64);
+    for byte in digest.iter() {
+        use std::fmt::Write;
+        let _ = write!(full, "{byte:02x}");
+    }
+    full
 }

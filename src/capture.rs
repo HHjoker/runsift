@@ -1,19 +1,23 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 
-use crate::cli::RunArgs;
+use crate::cli::{KeepMode, RunArgs};
 use crate::crash;
 use crate::diagnostics;
 use crate::git;
 use crate::logs;
-use crate::model::{CaptureMode, CommandResult, CorrelationContext, CrashEvidence, Manifest};
+use crate::model::{
+    CaptureMode, CommandResult, CorrelationContext, CrashEvidence, EVIDENCE_SCHEMA_VERSION,
+    Manifest,
+};
 use crate::pattern;
 use crate::profile::LogProfile;
 use crate::redact;
@@ -129,6 +133,21 @@ pub fn run(args: RunArgs) -> Result<i32> {
     join_reader(stderr_reader)?;
     let status = child.wait().context("failed to wait for child command")?;
     let finished_at = Utc::now();
+    let exit_code = process_exit_code(&status);
+
+    let keep_bundle = match args.keep {
+        KeepMode::Always => true,
+        KeepMode::Failure => !status.success(),
+        KeepMode::Never => false,
+    };
+    if !keep_bundle {
+        fs::remove_dir_all(&bundle_dir).ok();
+        eprintln!(
+            "runsift: evidence bundle skipped (--keep {})",
+            args.keep.label()
+        );
+        return Ok(exit_code);
+    }
 
     fs::write(bundle_dir.join("stdout.log"), &captured_stdout)?;
     fs::write(bundle_dir.join("stderr.log"), &captured_stderr)?;
@@ -189,10 +208,16 @@ pub fn run(args: RunArgs) -> Result<i32> {
         }
     }
 
+    // Collection order is the only order that is stable when events carry no
+    // parsed timestamp: every event of a run shares the same `observed_at`.
+    for (index, event) in events.iter_mut().enumerate() {
+        event.seq = index as u64;
+    }
     events.sort_by(|left, right| {
         left.timestamp
             .unwrap_or(left.observed_at)
             .cmp(&right.timestamp.unwrap_or(right.observed_at))
+            .then_with(|| left.seq.cmp(&right.seq))
             .then_with(|| left.event_id.cmp(&right.event_id))
     });
     let patterns = pattern::aggregate(&events);
@@ -206,7 +231,16 @@ pub fn run(args: RunArgs) -> Result<i32> {
     );
 
     let mut test_reports = Vec::new();
+    let mut stale_inputs: Vec<PathBuf> = Vec::new();
     for (index, path) in args.test_reports.iter().enumerate() {
+        if predates_run(path, started_at) {
+            stale_inputs.push(path.clone());
+            eprintln!(
+                "runsift: warning: test report {} predates this run; skipping it",
+                path.display()
+            );
+            continue;
+        }
         let artifact = test_report::artifact(index, path);
         match test_report::import(path, artifact.clone(), redact_enabled) {
             Ok(imported) => {
@@ -260,7 +294,7 @@ pub fn run(args: RunArgs) -> Result<i32> {
         success: status.success(),
     };
     let manifest = Manifest {
-        schema_version: 3,
+        schema_version: EVIDENCE_SCHEMA_VERSION,
         capture_mode: CaptureMode::Live,
         run_id: run_id.clone(),
         case_id: None,
@@ -282,6 +316,7 @@ pub fn run(args: RunArgs) -> Result<i32> {
         core_dump_count: crash_evidence.core_dumps.len(),
         debugger_report_count: crash_evidence.debugger_reports.len(),
         log_profile: log_profile.map(|value| value.name().to_owned()),
+        stale_inputs,
         artifacts,
     };
     report::write_bundle(
@@ -295,7 +330,36 @@ pub fn run(args: RunArgs) -> Result<i32> {
     )?;
 
     eprintln!("runsift: evidence bundle: {}", bundle_dir.display());
-    Ok(status.code().unwrap_or(1))
+    Ok(exit_code)
+}
+
+/// Preserve the wrapped command's exit status, including death by signal.
+fn process_exit_code(status: &ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// A test report older than the run cannot describe this run.
+///
+/// Two seconds of slack absorb coarse filesystem timestamps; the run's start
+/// time is recorded before the child starts, so this never rejects a report the
+/// child wrote itself.
+fn predates_run(path: &Path, started_at: DateTime<Utc>) -> bool {
+    let Some(modified) = path
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(DateTime::<Utc>::from)
+    else {
+        return false;
+    };
+    modified + Duration::seconds(2) < started_at
 }
 
 fn validate_id(label: &str, value: &str) -> Result<String> {

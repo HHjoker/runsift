@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cli::{AnalyzeAdapter, AnalyzeArgs, ContextArgs, OpenAiAdapterArgs, OpenAiApi};
-use crate::logs::stable_id;
+use crate::logs::{digest_hex, stable_id};
 use crate::model::{
-    CaptureMode, CrashEvidence, Diagnostic, Event, Manifest, Pattern, Severity, TestReport,
-    TestStatus,
+    CaptureMode, CrashEvidence, Diagnostic, EVIDENCE_SCHEMA_VERSION, Event, Manifest, Pattern,
+    Severity, TestReport, TestStatus,
 };
 use crate::redact;
 
@@ -25,6 +25,10 @@ pub const CONTEXT_PROTOCOL_VERSION: u32 = 2;
 pub const ANALYSIS_PROTOCOL: &str = "runsift.analysis";
 pub const ANALYSIS_PROTOCOL_VERSION: u32 = 1;
 const MIN_TOKEN_BUDGET: usize = 600;
+/// Budget used when a bundle is analyzed without a recorded context.
+pub const DEFAULT_TOKEN_BUDGET: usize = 8_000;
+/// Where `analyze` writes the prompt it actually sent.
+const SENT_PROMPT_FILE: &str = "ai/prompt.sent.md";
 
 #[derive(Debug)]
 pub struct EvidenceBundle {
@@ -41,6 +45,11 @@ pub struct EvidenceBundle {
 pub struct DiagnosticContext {
     pub protocol: String,
     pub protocol_version: u32,
+    /// Digest of this context with `generated_at`, `budget.estimated_tokens`, and
+    /// `context_sha256` normalized, so rebuilding the same selection yields the
+    /// same value and any edit to the file is detectable.
+    #[serde(default)]
+    pub context_sha256: String,
     pub generated_at: DateTime<Utc>,
     pub source: ContextSource,
     pub budget: ContextBudget,
@@ -177,6 +186,12 @@ pub struct AnalysisEnvelope {
     pub protocol_version: u32,
     pub generated_at: DateTime<Utc>,
     pub source_run_id: String,
+    /// Digest of the exact context that produced this analysis.
+    pub context_sha256: String,
+    /// Digest of the exact prompt that was sent to the adapter.
+    pub prompt_sha256: String,
+    /// Bundle-relative path of the saved prompt.
+    pub prompt_file: String,
     pub adapter: String,
     pub analysis: AnalysisResult,
 }
@@ -213,13 +228,18 @@ pub fn context_command(args: ContextArgs) -> Result<i32> {
 
 pub fn analyze_command(args: AnalyzeArgs) -> Result<i32> {
     let bundle = EvidenceBundle::load(&args.bundle)?;
-    let context = build_context(&bundle, args.token_budget)?;
+    let context = resolve_context(&bundle, args.token_budget, args.rebuild_context)?;
     let prompt = prompt(&context)?;
+    let prompt_digest = digest_hex(&prompt);
     let output = args
         .output
         .clone()
         .unwrap_or_else(|| args.bundle.join("ai/analysis.json"));
-    ensure_outputs_available(&[&output], args.force)?;
+    let prompt_path = args.bundle.join(SENT_PROMPT_FILE);
+    ensure_outputs_available(&[&output, &prompt_path], args.force)?;
+    // Save the prompt first: if the adapter fails, the exact input is still on
+    // disk for a retry or a bug report.
+    write_text(&prompt_path, &prompt, args.force)?;
     let (adapter, raw) = match args.adapter {
         AnalyzeAdapter::Local(local) => {
             let label = local
@@ -240,25 +260,105 @@ pub fn analyze_command(args: AnalyzeArgs) -> Result<i32> {
         protocol: ANALYSIS_PROTOCOL.to_owned(),
         protocol_version: ANALYSIS_PROTOCOL_VERSION,
         generated_at: Utc::now(),
-        source_run_id: context.source.correlation_id,
+        source_run_id: context.source.correlation_id.clone(),
+        context_sha256: context.context_sha256.clone(),
+        prompt_sha256: prompt_digest,
+        prompt_file: SENT_PROMPT_FILE.to_owned(),
         adapter,
         analysis,
     };
     write_json(&output, &envelope, args.force)?;
     eprintln!("runsift: validated AI analysis: {}", output.display());
+    eprintln!("runsift: sent prompt: {}", prompt_path.display());
     Ok(0)
+}
+
+/// Reuse the recorded context so `analyze` reasons over exactly what `context`
+/// published; a rebuild is explicit and auditable.
+fn resolve_context(
+    bundle: &EvidenceBundle,
+    token_budget: Option<usize>,
+    rebuild: bool,
+) -> Result<DiagnosticContext> {
+    let path = bundle.directory.join("ai/context.json");
+    if rebuild || !path.exists() {
+        return build_context(bundle, token_budget.unwrap_or(DEFAULT_TOKEN_BUDGET));
+    }
+
+    let context: DiagnosticContext = read_json(&path)?;
+    if context.protocol != CONTEXT_PROTOCOL || context.protocol_version != CONTEXT_PROTOCOL_VERSION
+    {
+        bail!(
+            "{} uses protocol {} v{}, expected {} v{}; pass --rebuild-context to regenerate it",
+            path.display(),
+            context.protocol,
+            context.protocol_version,
+            CONTEXT_PROTOCOL,
+            CONTEXT_PROTOCOL_VERSION
+        );
+    }
+    if context.source.correlation_id != bundle.manifest.run_id {
+        bail!(
+            "{} describes run `{}`, not `{}`; pass --rebuild-context to regenerate it",
+            path.display(),
+            context.source.correlation_id,
+            bundle.manifest.run_id
+        );
+    }
+    verify_context_digest(&context)
+        .with_context(|| format!("refusing to analyze {}", path.display()))?;
+    if let Some(budget) = token_budget {
+        if budget != context.budget.max_tokens {
+            bail!(
+                "{} was generated with a {}-token budget; pass --rebuild-context to regenerate it at {budget} tokens",
+                path.display(),
+                context.budget.max_tokens
+            );
+        }
+    }
+    Ok(context)
+}
+
+/// Digest of a context with the volatile fields normalized away.
+pub fn context_digest(context: &DiagnosticContext) -> Result<String> {
+    let mut canonical = context.clone();
+    canonical.generated_at = DateTime::<Utc>::UNIX_EPOCH;
+    canonical.budget.estimated_tokens = 0;
+    canonical.context_sha256 = String::new();
+    Ok(digest_hex(&serde_json::to_string(&canonical)?))
+}
+
+/// Fail when a stored context no longer matches its recorded digest.
+pub fn verify_context_digest(context: &DiagnosticContext) -> Result<()> {
+    if context.context_sha256.is_empty() {
+        bail!(
+            "context has no `context_sha256` because it was generated by an older RunSift; regenerate it with `runsift context --force` or pass --rebuild-context"
+        );
+    }
+    if context_digest(context)? != context.context_sha256 {
+        bail!(
+            "context contents do not match `context_sha256`, so it was edited after generation; pass --rebuild-context to regenerate it"
+        );
+    }
+    Ok(())
 }
 
 impl EvidenceBundle {
     pub fn load(directory: &Path) -> Result<Self> {
         let manifest: Manifest = read_json(&directory.join("manifest.json"))?;
-        if !matches!(manifest.schema_version, 2 | 3) {
+        if !(2..=EVIDENCE_SCHEMA_VERSION).contains(&manifest.schema_version) {
             bail!(
-                "unsupported evidence schema {}, expected 2 or 3",
+                "unsupported evidence schema {}, expected 2..={EVIDENCE_SCHEMA_VERSION}",
                 manifest.schema_version
             );
         }
-        let events = read_jsonl(&directory.join("events.jsonl"))?;
+        let mut events: Vec<Event> = read_jsonl(&directory.join("events.jsonl"))?;
+        if manifest.schema_version < EVIDENCE_SCHEMA_VERSION {
+            // Schemas 2 and 3 record no `seq`; their file order is the collection order.
+            for (index, event) in events.iter_mut().enumerate() {
+                event.seq = index as u64;
+            }
+        }
         let patterns = read_json(&directory.join("patterns.json"))?;
         let tests = read_json(&directory.join("tests.json"))?;
         let diagnostics = read_json(&directory.join("diagnostics.json"))?;
@@ -285,7 +385,8 @@ pub fn build_context(bundle: &EvidenceBundle, token_budget: usize) -> Result<Dia
     let mut facts = Vec::new();
     let missing = base_missing_information(bundle);
     let mut context = empty_context(bundle, token_budget, candidate_count, missing);
-    let base_tokens = estimate_tokens(&prompt(&context)?);
+    finish_context(&mut context, candidate_count)?;
+    let base_tokens = context.budget.estimated_tokens;
     if base_tokens >= token_budget {
         bail!(
             "token budget {token_budget} is too small for protocol overhead (about {base_tokens} tokens)"
@@ -335,6 +436,7 @@ fn empty_context(
     DiagnosticContext {
         protocol: CONTEXT_PROTOCOL.to_owned(),
         protocol_version: CONTEXT_PROTOCOL_VERSION,
+        context_sha256: String::new(),
         generated_at: Utc::now(),
         source: ContextSource {
             bundle: bundle.directory.clone(),
@@ -412,9 +514,7 @@ fn finish_context(context: &mut DiagnosticContext, candidate_count: usize) -> Re
                 .to_owned(),
         });
     }
-    context.budget.estimated_tokens = 0;
-    let first = estimate_tokens(&prompt(context)?);
-    context.budget.estimated_tokens = first;
+    context.context_sha256 = context_digest(context)?;
     context.budget.estimated_tokens = estimate_tokens(&prompt(context)?);
     Ok(())
 }
@@ -662,6 +762,13 @@ fn base_missing_information(bundle: &EvidenceBundle) -> Vec<MissingInformation> 
             "missing_crash_context",
             "No core metadata or debugger report was provided",
             "A crash root cause may require stack and signal context",
+        ));
+    }
+    if !bundle.manifest.stale_inputs.is_empty() {
+        items.push(missing(
+            "missing_fresh_test_report",
+            "At least one provided test report predates this run and was skipped",
+            "A failure may be attributed to a test result that this run did not produce",
         ));
     }
     if bundle

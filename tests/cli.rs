@@ -126,3 +126,237 @@ fn run_redacts_secrets_in_manifest_command_arguments() {
 
     let _ = fs::remove_dir_all(directory);
 }
+
+#[test]
+fn events_without_timestamps_keep_their_collection_order() {
+    let directory = support::temp_directory("ordering");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("app.log");
+    fs::write(&log, "").unwrap();
+    let script = format!(
+        "printf 'alpha info one\\nalpha info two\\nbeta error three\\n' >> '{}'",
+        log.display()
+    );
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_ordering",
+        "--log",
+        log.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+
+    let events = fs::read_to_string(directory.join("run_ordering/events.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let messages: Vec<&str> = events
+        .iter()
+        .map(|event| event["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        vec!["alpha info one", "alpha info two", "beta error three"]
+    );
+    // Every event shares one observed_at, so the sequence field is what keeps
+    // the ordering stable instead of falling back to a hash of the event ID.
+    let sequences: Vec<u64> = events
+        .iter()
+        .map(|event| event["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sequences, vec![0, 1, 2]);
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn keep_failure_drops_the_bundle_of_a_successful_run() {
+    let directory = support::temp_directory("keep-failure-success");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_kept",
+        "--keep",
+        "failure",
+        "--",
+        "sh",
+        "-c",
+        "exit 0",
+    ]);
+
+    assert!(output.status.success());
+    assert!(text(&output).contains("evidence bundle skipped (--keep failure)"));
+    assert!(!directory.join("run_kept").exists());
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn keep_failure_keeps_the_bundle_of_a_failed_run() {
+    let directory = support::temp_directory("keep-failure-failed");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_kept",
+        "--keep",
+        "failure",
+        "--",
+        "sh",
+        "-c",
+        "exit 7",
+    ]);
+
+    assert_eq!(output.status.code(), Some(7));
+    assert!(directory.join("run_kept/manifest.json").exists());
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn keep_never_drops_the_bundle_even_when_the_command_fails() {
+    let directory = support::temp_directory("keep-never");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_dropped",
+        "--keep",
+        "never",
+        "--",
+        "sh",
+        "-c",
+        "exit 7",
+    ]);
+
+    assert_eq!(output.status.code(), Some(7));
+    assert!(!directory.join("run_dropped").exists());
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_death_is_reported_as_128_plus_the_signal() {
+    let directory = support::temp_directory("signal");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_signal",
+        "--",
+        "sh",
+        "-c",
+        "kill -9 $$",
+    ]);
+
+    assert_eq!(output.status.code(), Some(137));
+    let manifest = fs::read_to_string(directory.join("run_signal/manifest.json")).unwrap();
+    assert!(manifest.contains("\"success\": false"));
+    assert!(manifest.contains("\"exit_code\": null"));
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn test_report_written_before_the_run_is_skipped() {
+    let directory = support::temp_directory("stale-report");
+    fs::create_dir_all(&directory).unwrap();
+    let report = directory.join("ctest.xml");
+    fs::write(&report, JUNIT_REPORT).unwrap();
+    // Backdate the report so it clearly belongs to an earlier invocation.
+    let file = fs::OpenOptions::new().write(true).open(&report).unwrap();
+    file.set_times(
+        fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)),
+    )
+    .unwrap();
+    drop(file);
+
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_stale",
+        "--test-report",
+        report.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        "exit 0",
+    ]);
+
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("predates this run; skipping it"));
+    assert_eq!(
+        fs::read_to_string(directory.join("run_stale/tests.json"))
+            .unwrap()
+            .trim(),
+        "[]"
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(directory.join("run_stale/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["stale_inputs"][0].as_str().unwrap(),
+        report.to_str().unwrap()
+    );
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn test_report_written_during_the_run_is_imported() {
+    let directory = support::temp_directory("fresh-report");
+    fs::create_dir_all(&directory).unwrap();
+    let report = directory.join("ctest.xml");
+    let script = format!("cat > '{}' <<'XML'\n{JUNIT_REPORT}XML\n", report.display());
+
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_fresh",
+        "--test-report",
+        report.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ]);
+
+    assert!(output.status.success(), "{}", text(&output));
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(directory.join("run_fresh/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["test_count"], 1);
+    assert_eq!(manifest["failed_test_count"], 1);
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+const JUNIT_REPORT: &str = "<?xml version=\"1.0\"?>
+<testsuites tests=\"1\" failures=\"1\" name=\"AllTests\">
+  <testsuite name=\"ParserTest\" tests=\"1\">
+    <testcase name=\"RejectsBad\" status=\"run\" result=\"completed\">
+      <failure message=\"boom\">expected true</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+";

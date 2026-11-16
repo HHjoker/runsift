@@ -14,6 +14,7 @@ fn normalizes_dynamic_values() {
 fn stacktrace_does_not_split_the_error_pattern() {
     let event = |id: &str, message: &str| Event {
         event_id: id.to_owned(),
+        seq: 0,
         context: CorrelationContext {
             run_id: "run_test".to_owned(),
             ..Default::default()

@@ -4,14 +4,16 @@ use anyhow::Result;
 use clap::Parser;
 
 use runsift::cli::{Cli, Command};
-use runsift::{ai, capture, importer, inspect};
+use runsift::{ai, capture, cite, importer, inspect};
 
 fn main() {
     match try_main() {
         Ok(code) => process::exit(code),
         Err(error) => {
+            // 70 (EX_SOFTWARE) marks a RunSift failure and can never collide
+            // with a status the wrapped command produced.
             eprintln!("runsift: {error:#}");
-            process::exit(2);
+            process::exit(70);
         }
     }
 }
@@ -26,5 +28,6 @@ fn try_main() -> Result<i32> {
         Command::Investigate(args) => runsift::investigate::run(args),
         Command::Context(args) => ai::context_command(args),
         Command::Analyze(args) => ai::analyze_command(args),
+        Command::Cite(args) => cite::command(args),
     }
 }

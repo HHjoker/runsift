@@ -1,6 +1,7 @@
 pub mod ai;
 mod batch;
 pub mod capture;
+pub mod cite;
 pub mod cli;
 pub mod crash;
 pub mod diagnostics;

@@ -53,7 +53,7 @@ SUMMARY: AddressSanitizer: heap-use-after-free
 
     let bundle = output_dir.join("field_4821");
     let manifest = read_json(&bundle.join("manifest.json"));
-    assert_eq!(manifest["schema_version"], 3);
+    assert_eq!(manifest["schema_version"], 4);
     assert_eq!(manifest["capture_mode"], "import");
     assert_eq!(manifest["case_id"], "field_4821");
     assert!(manifest.get("command").is_none());
@@ -219,7 +219,7 @@ fn failed_import_does_not_leave_a_partial_bundle() {
         log.to_str().unwrap(),
     ]);
 
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(70));
     assert!(!output_dir.join("broken_case").exists());
     assert_eq!(fs::read_dir(&output_dir).unwrap().count(), 0);
     assert_eq!(

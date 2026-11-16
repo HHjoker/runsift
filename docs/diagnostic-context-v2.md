@@ -2,7 +2,7 @@
 
 `runsift.diagnostic-context` version `2` is the stable handoff for both live
 captures and historical incident imports. It is generated from evidence schema
-version `2` or `3`; new RunSift `0.4` bundles use schema version `3`.
+versions `2` through `4`; new RunSift `0.6` bundles use schema version `4`.
 
 ## Invariants
 
@@ -17,6 +17,11 @@ version `2` or `3`; new RunSift `0.4` bundles use schema version `3`.
 - Imported sources retain their original path, SHA-256, copied artifact, and
   original byte offsets.
 - Token estimates are deterministic approximations, not provider token counts.
+- `context_sha256` covers every context field except `generated_at`,
+  `budget.estimated_tokens`, and itself, so rebuilding a context from the same
+  bundle always reproduces the same digest.
+- `analyze` reuses the bundle's `ai/context.json` after verifying that digest;
+  it only rebuilds the context when `--rebuild-context` is passed.
 
 ## Historical context shape
 
@@ -24,10 +29,11 @@ version `2` or `3`; new RunSift `0.4` bundles use schema version `3`.
 {
   "protocol": "runsift.diagnostic-context",
   "protocol_version": 2,
+  "context_sha256": "9f2c...",
   "generated_at": "2026-08-02T10:10:00Z",
   "source": {
     "bundle": ".runsift/cases/field-4821",
-    "evidence_schema_version": 3,
+    "evidence_schema_version": 4,
     "correlation_id": "field-4821",
     "run_id": null,
     "capture_mode": "import",
@@ -75,4 +81,7 @@ The embedded `response_contract.schema` is authoritative for the expected model
 result. RunSift validates the adapter response before writing
 `ai/analysis.json`. The analysis envelope remains `runsift.analysis` version
 `1`; its `source_run_id` contains the bundle correlation ID, which is the
-`case_id` for historical imports.
+`case_id` for historical imports. The envelope also records `context_sha256`,
+`prompt_sha256`, and `prompt_file`, and `analyze` writes the exact prompt it
+sent to `ai/prompt.sent.md` before the adapter starts, so a later reader can
+prove what the model was shown.

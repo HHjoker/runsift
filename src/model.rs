@@ -3,6 +3,13 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Evidence bundle schema written by this version of RunSift.
+///
+/// Version 3 added `Manifest.capture_mode`; version 4 adds `Event.seq` and
+/// `Manifest.stale_inputs`. All of them are additive, so versions 2 and 3 remain
+/// readable.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -61,6 +68,15 @@ pub struct EvidenceRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub event_id: String,
+    /// Position of this event in the collection order of the run.
+    ///
+    /// `seq` is the tiebreaker when two events share a timestamp (or have no
+    /// timestamp at all, in which case `observed_at` is the same instant for
+    /// every event of the run) so the bundle keeps source order instead of
+    /// falling back to hash order. Schema 2 bundles have no `seq`; `seq` is
+    /// backfilled from the `events.jsonl` line order when they are loaded.
+    #[serde(default)]
+    pub seq: u64,
     pub context: CorrelationContext,
     pub observed_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,5 +299,8 @@ pub struct Manifest {
     pub debugger_report_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_profile: Option<String>,
+    /// Input files that were rejected because they predate this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_inputs: Vec<PathBuf>,
     pub artifacts: Vec<String>,
 }

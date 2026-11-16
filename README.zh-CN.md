@@ -14,8 +14,8 @@ RunSift 是一个本地优先、模型无关的工程诊断上下文工具。它
 
 > [!IMPORTANT]
 > 项目目前处于早期开发阶段，证据格式和命令行参数在 `1.0` 之前可能调整。
-> Rust library API 目前也不保证稳定。RunSift `0.5` 生成的证据格式版本为 `3`，
-> 诊断上下文协议版本为 `2`，并继续读取旧的 schema v2 证据包。
+> Rust library API 目前也不保证稳定。RunSift `0.6` 生成的证据格式版本为 `4`，
+> 诊断上下文协议版本为 `2`，并继续读取旧的 schema v2/v3 证据包。
 
 ## 为什么需要 RunSift
 
@@ -72,6 +72,8 @@ CTest / 可执行程序
 | Git 现场 | 记录仓库、commit、分支和修改文件 |
 | 双重输出 | 同时生成机器可读 JSON/JSONL 和人工可读 Markdown |
 | CI 兼容 | RunSift 返回被包装命令的退出码，不会掩盖失败 |
+| 信号保真 | 被信号 `N` 终止的命令以 `128 + N` 返回，而不是笼统的失败码 |
+| 保留策略 | `--keep failure` 或 `--keep never` 在成功时跳过诊断包写入 |
 
 这些能力不依赖 AI，即使只用于压缩日志和整理失败现场也可以独立工作。
 
@@ -108,6 +110,9 @@ CTest / 可执行程序
 | 本地适配器 | 通过 stdin 将 prompt 交给显式指定的本地进程 |
 | OpenAI-compatible 适配器 | 默认支持 Responses，也提供 Chat Completions 兼容模式 |
 | 工具集成 | 将上下文输出为 stdout JSON，供 Agent、CI 或自研工具使用 |
+| 可验证交接 | 记录 `context_sha256`、`prompt_sha256`，并落盘实际发送的 prompt |
+| 上下文复用 | `analyze` 复用诊断包中的 `ai/context.json`，`--rebuild-context` 才会重新生成 |
+| 直接取证 | `cite` 将任意证据 ID 还原为原始字节和文本 |
 
 ## 快速开始
 
@@ -230,6 +235,8 @@ touch build/logs/application.log
 `--` 后面的所有内容都是需要执行的原始命令。
 
 如果 CTest 返回 `8`，RunSift 完成诊断包后也会返回 `8`，因此可以直接用于 CI。
+添加 `--keep failure` 可以让命令成功时不写诊断包，`--keep never` 则完全不写，
+避免绿色构建也占用存储。
 
 ### 捕获普通程序
 
@@ -281,6 +288,10 @@ GoogleTest 使用其 XML 输出：
   ./build/parser_tests --gtest_output=xml:build/gtest-results.xml
 ```
 
+只有当测试报告在本次运行期间（或开始前 2 秒内）被修改时才会被导入。更早的文件
+会被跳过并记录在 `manifest.json` 的 `stale_inputs` 中，避免上一次运行残留的
+XML 冒充本次结果。
+
 写入 stderr 的 ASan、UBSan、TSan 报告会被自动识别。已有的 core dump 和调试器
 报告可以通过 `--core` 与 `--debugger-report` 附加：
 
@@ -306,6 +317,8 @@ runsift context .runsift/runs/<run_id> --token-budget 8000
 历史问题使用 `.runsift/cases/<case_id>`。
 
 该命令写入 `ai/context.json` 和 `ai/prompt.md`，只在本地工作，不访问模型。
+上下文会记录 `context_sha256`，覆盖其内容但不包含生成时间与 token 估算，后续可以
+据此校验上下文未被改动。
 如果其他工具需要机器可读输出：
 
 ```bash
@@ -338,6 +351,21 @@ runsift analyze .runsift/runs/<run_id> openai \
 `--api chat-completions`。RunSift 会校验返回 JSON；任何没有引用已选证据的结论或
 推断都不会被写入有效分析文件。
 
+`analyze` 默认复用诊断包中已有的 `ai/context.json`，先校验其摘要，再在适配器
+启动前把实际 prompt 写入 `ai/prompt.sent.md`。`ai/analysis.json` 会同时记录
+`context_sha256`、`prompt_sha256` 和 `prompt_file`，可以证明模型当时看到了什么。
+修改 `--token-budget` 等参数后，用 `--rebuild-context` 重新生成上下文。
+
+## 退出码
+
+- `0`：被包装的命令执行成功；
+- 其他值：被包装命令自身的退出码，原样返回；
+- `128 + N`：命令被信号 `N` 终止（例如 `SIGKILL` 对应 `137`）；
+- `70`：RunSift 自身出错（参数、诊断包无法读取、分析结果无效等）；
+- `2`：命令行用法错误。
+
+`--keep` 只决定是否写入诊断包，不改变退出码。
+
 ## 诊断包
 
 实时运行和历史问题使用不同的父目录，但下游采用相同证据接口：
@@ -357,6 +385,7 @@ runsift analyze .runsift/runs/<run_id> openai \
     ├── ai/
     │   ├── context.json
     │   ├── prompt.md
+    │   ├── prompt.sent.md
     │   └── analysis.json
     ├── debugger/
     │   └── 000-lldb-backtrace.txt
@@ -384,9 +413,11 @@ runsift analyze .runsift/runs/<run_id> openai \
 
 记录本次采集或导入的确定性元数据：
 
+- `schema_version`（当前为 `4`）以及被跳过的 `stale_inputs`；
 - `capture_mode`（`live` 或 `import`）；
 - 实时证据使用 `run_id`，历史证据使用 `case_id`；
 - 实时采集存在时记录命令、参数和退出码；
+- 可选的 `batch_id`、`test_id`；
 - 处理时间范围和日志中识别到的时间范围；
 - 工作目录；
 - 实时采集可选的 Git commit、分支和工作区状态；
@@ -402,6 +433,7 @@ runsift analyze .runsift/runs/<run_id> openai \
 ```json
 {
   "event_id": "evt_3adf68923eead391",
+  "seq": 0,
   "context": {
     "run_id": "run_ci_4821",
     "batch_id": "ci_4821",
@@ -422,6 +454,9 @@ runsift analyze .runsift/runs/<run_id> openai \
 }
 ```
 
+事件按解析出的时间、观察时间、`seq`（采集顺序）依次排序。没有时间戳的日志
+因此保持文件里的原始顺序，而不会退化成按事件 ID 哈希排序。
+
 后续分析结论应引用 `event_id`，而不是只输出一段无法验证的自然语言。
 
 ### `patterns.json`
@@ -439,7 +474,8 @@ invalid record length 21 at offset 17664
 invalid record length <num> at offset <num>
 ```
 
-模式中保留出现次数、严重级别、首次和最后观察时间，以及代表事件 ID。
+模式中保留出现次数、严重级别、首次和最后观察时间（日志带时间戳时优先使用事件
+时间），以及代表事件 ID。
 
 ### `summary.md`
 
@@ -460,7 +496,21 @@ invalid record length <num> at offset <num>
 - `diagnostics.json` 保存结构化 ASan、UBSan、TSan 问题、调用栈和字节级证据位置；
 - `crash.json` 保存轻量 core dump 元数据和解析后的 GDB/LLDB 报告。
 - `ai/context.json` 和 `ai/prompt.md` 保存本地生成、受预算约束的模型交接内容；
-  `ai/analysis.json` 只在显式调用适配器并通过引用校验后生成。
+  `ai/analysis.json` 只在显式调用适配器并通过引用校验后生成；
+  `ai/prompt.sent.md` 是适配器实际收到的 prompt 原文。
+
+### `cite`：回到原始证据
+
+诊断包里的任意证据 ID 都可以还原成产生它的原始字节：
+
+```bash
+runsift cite .runsift/runs/<run_id> evt_3adf68923eead391
+runsift cite .runsift/runs/<run_id> evt_3adf68923eead391 --json
+```
+
+输出会给出源文件、字节区间，然后打印原始文本（与诊断包其余部分一样已脱敏）。
+事件、模式、测试用例、Sanitizer、core dump、调试器报告和 run ID 都可以解析，
+`--max-chars` 用于放大或缩小输出窗口。
 
 ## spdlog 格式
 
@@ -574,6 +624,7 @@ spdlog。
 - Token 数量是与厂商无关的确定性估算，不是具体模型 tokenizer 的精确结果；
 - OpenAI 适配器保持精简，暂不支持重试、流式响应、对话状态或厂商特定工具调用；
 - 已提供 JSON stdout 工具接口，尚未实现独立 MCP Server；
+- Windows 可以构建，但 CI 与集成测试目前假设存在 POSIX shell；
 - RunSift 能校验证据 ID 和响应格式，但不能证明模型解释在逻辑上一定正确；
 - RunSift 不会修改源码；
 - 当前采集和聚合主要在内存完成，不适合无边界的超大日志输入。
@@ -609,6 +660,9 @@ spdlog。
 - [x] 本地模型和 OpenAI-compatible 接口
 - [x] 机器可读 CLI 工具接口（`context --stdout`）
 - [x] 分析结论到证据 ID 的强制引用
+- [x] 每次分析记录上下文与 prompt 溯源信息
+- [x] `cite` 将证据还原为原始字节
+- [x] 信号准确的退出码与 `--keep` 保留策略
 - [ ] 独立 MCP Server
 
 ### 阶段四：历史问题证据（当前）

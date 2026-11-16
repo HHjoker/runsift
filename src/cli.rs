@@ -9,8 +9,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     version,
     arg_required_else_help = true,
     about = "Turn live runs or historical logs into traceable diagnostic context",
-    long_about = "RunSift captures a program or test run, or imports complete historical logs when a problem cannot be reproduced. It extracts high-signal events into a compact local evidence bundle for developers, CI tools, and AI analysis.\n\n`run`, `import`, and `context` stay local. Only the explicit `analyze` command invokes the model adapter you select. RunSift validates that model findings cite evidence from the generated context and never modifies source code or imported logs.",
-    after_help = "QUICK START:\n  runsift run -- ./build/unit_tests\n  runsift import --case-id field-4821 /var/log/app.log\n  runsift context .runsift/cases/field-4821 --token-budget 8000\n\nOUTPUT:\n  `run` creates .runsift/runs/<run_id>/ for a live command.\n  `import` creates .runsift/cases/<case_id>/ for historical evidence.\n  Both contain summary.md plus traceable JSON evidence.\n  `context` stays local; `analyze` explicitly invokes a selected model adapter.\n\nRun `runsift help <COMMAND>` for options and examples."
+    long_about = "RunSift captures a program or test run, or imports complete historical logs when a problem cannot be reproduced. It extracts high-signal events into a compact local evidence bundle for developers, CI tools, and AI analysis.\n\n`run`, `import`, `context`, and `cite` stay local. Only the explicit `analyze` command invokes the model adapter you select. RunSift validates that model findings cite evidence from the generated context and never modifies source code or imported logs.",
+    after_help = "QUICK START:\n  runsift run -- ./build/unit_tests\n  runsift import --case-id field-4821 /var/log/app.log\n  runsift context .runsift/cases/field-4821 --token-budget 8000\n  runsift cite .runsift/cases/field-4821 evt_1a2b3c4d\n\nOUTPUT:\n  `run` creates .runsift/runs/<run_id>/ for a live command.\n  `import` creates .runsift/cases/<case_id>/ for historical evidence.\n  Both contain summary.md plus traceable JSON evidence.\n  `context` stays local; `analyze` explicitly invokes a selected model adapter.\n  `cite` prints the exact bytes behind one evidence ID.\n\nRun `runsift help <COMMAND>` for options and examples."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -21,7 +21,7 @@ pub struct Cli {
 pub enum Command {
     #[command(
         about = "Execute a program or test and collect its diagnostic evidence",
-        long_about = "Execute exactly one program or test command while capturing stdout, stderr, selected log files, test reports, sanitizer findings, and crash metadata.\n\nRunSift writes an isolated evidence bundle after the command exits and returns the command's original exit code, so failures remain visible in local scripts and CI.",
+        long_about = "Execute exactly one program or test command while capturing stdout, stderr, selected log files, test reports, sanitizer findings, and crash metadata.\n\nRunSift writes an isolated evidence bundle after the command exits and returns the command's original exit code, so failures remain visible in local scripts and CI. A command killed by signal N exits as 128 + N, and RunSift's own failures exit 70, so neither can be mistaken for the wrapped command's status.",
         after_help = "EXAMPLES:\n  Run a test binary:\n    runsift run -- ./build/unit_tests\n\n  Capture spdlog output from CTest:\n    runsift run --log build/logs/app.log -- \\\n      ctest --test-dir build --output-on-failure\n\n  Capture structured CTest results:\n    runsift run --test-report build/ctest.xml -- \\\n      ctest --test-dir build --output-junit build/ctest.xml\n\nThe `--` separator is required. Everything after it is the program and its arguments."
     )]
     Run(RunArgs),
@@ -48,10 +48,17 @@ pub enum Command {
 
     #[command(
         about = "Analyze a bundle through an explicit local or OpenAI-compatible adapter",
-        long_about = "Build the same citation-ready context as `runsift context`, invoke the selected model adapter, validate the returned JSON, and reject findings or hypotheses that do not cite evidence included in the context.\n\nNo model is contacted unless this command is explicitly run.",
+        long_about = "Reuse the citation-ready context already recorded in the bundle, invoke the selected model adapter, validate the returned JSON, and reject findings or hypotheses that do not cite evidence included in the context. The context digest is verified first; pass --rebuild-context to regenerate it.\n\nNo model is contacted unless this command is explicitly run.",
         after_help = "EXAMPLES:\n  Local command adapter (prompt is sent on stdin):\n    runsift analyze .runsift/runs/<run_id> local -- ollama run qwen3\n\n  OpenAI Responses-compatible endpoint:\n    runsift analyze .runsift/runs/<run_id> openai \\\n      --base-url https://api.openai.com/v1 \\\n      --model <MODEL> --api-key-env OPENAI_API_KEY"
     )]
     Analyze(AnalyzeArgs),
+
+    #[command(
+        about = "Print the exact source span behind an evidence ID",
+        long_about = "Resolve an evidence ID from a bundle to the artifact bytes that back it, so a human or an agent can verify a claim without trusting the summary.\n\nEvents and diagnostics resolve to the recorded byte range in their source file; patterns, tests, core dumps, debugger reports, and the run itself resolve to their structured record. Output is local text you can paste into a review or a model prompt.",
+        after_help = "EXAMPLES:\n  Show the bytes behind one event:\n    runsift cite .runsift/runs/<run_id> evt_1a2b3c4d\n\n  Machine-readable citation for an agent or CI tool:\n    runsift cite .runsift/runs/<run_id> pat_9f8e7d6c --json\n\nEvidence IDs come from ai/context.json, events.jsonl, patterns.json, tests.json, diagnostics.json, or crash.json."
+    )]
+    Cite(CiteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -204,6 +211,16 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, help_heading = "OUTPUT")]
     pub no_redact: bool,
 
+    /// When to keep the evidence bundle: always, only on failure, or never.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = KeepMode::Always,
+        value_name = "MODE",
+        help_heading = "OUTPUT"
+    )]
+    pub keep: KeepMode,
+
     /// Program and arguments to execute. Must follow the `--` separator.
     #[arg(
         required = true,
@@ -247,9 +264,13 @@ pub struct AnalyzeArgs {
     #[arg(value_name = "BUNDLE")]
     pub bundle: PathBuf,
 
-    /// Approximate maximum tokens for model input.
-    #[arg(long, default_value_t = 8_000, value_name = "TOKENS")]
-    pub token_budget: usize,
+    /// Approximate maximum tokens for model input. Defaults to the budget recorded in ai/context.json.
+    #[arg(long, value_name = "TOKENS")]
+    pub token_budget: Option<usize>,
+
+    /// Rebuild ai/context.json instead of reusing the recorded context.
+    #[arg(long)]
+    pub rebuild_context: bool,
 
     /// Validated analysis JSON path. Defaults to BUNDLE/ai/analysis.json.
     #[arg(long, value_name = "PATH")]
@@ -317,4 +338,43 @@ pub enum OpenAiApi {
     Responses,
     /// POST /chat/completions for compatible servers using the older chat shape.
     ChatCompletions,
+}
+
+#[derive(Debug, Args)]
+pub struct CiteArgs {
+    /// Existing RunSift evidence bundle directory.
+    #[arg(value_name = "BUNDLE")]
+    pub bundle: PathBuf,
+
+    /// Evidence ID from the bundle: event, pattern, test, diagnostic, core, debugger report, or run.
+    #[arg(value_name = "EVIDENCE_ID")]
+    pub evidence: String,
+
+    /// Maximum characters of the cited span to print.
+    #[arg(long = "max-chars", default_value_t = 6_000, value_name = "CHARS")]
+    pub max_chars: usize,
+
+    /// Print the citation as JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KeepMode {
+    /// Always write the evidence bundle.
+    Always,
+    /// Write the bundle only when the command fails or is killed by a signal.
+    Failure,
+    /// Never write the evidence bundle.
+    Never,
+}
+
+impl KeepMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Failure => "failure",
+            Self::Never => "never",
+        }
+    }
 }
