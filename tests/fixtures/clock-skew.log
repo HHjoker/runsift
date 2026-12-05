@@ -1,0 +1,5 @@
+2026-10-05T08:00:00.000Z level=info msg="stage start" shard_id=7 node=a
+2026-10-05T08:00:01.000Z level=info msg="stage read" shard_id=7 node=a records=1000
+2026-10-05T06:00:02.000Z level=warn msg="clock jumped backwards" shard_id=7 node=a delta_s=-7200
+2026-10-05T06:00:03.000Z level=error msg="write failed" shard_id=7 code=CORRUPT status=failed
+2026-10-05T08:00:05.000Z level=critical msg="shard aborted" shard_id=7 status=abandoned

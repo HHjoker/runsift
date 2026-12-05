@@ -54,7 +54,10 @@ RunSift 的实现：可归属 → `Event.fields` 里的实体键（`order_id`、
 | `first_cause` | 该对象最先出错的是哪条、为什么是它 | 可区分 |
 | `signals` | 失败之前有没有前兆（同对象、首因前 30 秒） | 可区分 |
 | `timeline` | 该对象的时间线（最多 40 条，按时间与 seq；以首因为中心取窗口，省略条数记在 `timeline_omitted`） | 可复核 |
+| `chain` | 首因之后发生了什么：retry / cascade / recovery / terminal / progress | 因果 |
+| `stalls` | 该对象时间线里 30 秒以上的空洞（阈值 = max(30s, 中位间隔×10)） | 时序形态 |
 | `impact` | 影响面：严重度分布、top 模板、字段分布、受影响对象数 | 集合信号 |
+| `baseline` | 给了 `--baseline` 时：哪些失败模板是旧毛病、哪些消失了 | 集合信号 |
 | `gaps` | 证据缺什么，以及缺了会怎样 | 诚实性 |
 
 ### 锚点与首因的选择规则
@@ -86,6 +89,8 @@ RunSift 的实现：可归属 → `Event.fields` 里的实体键（`order_id`、
 - 计算型：`unstructured_lines`、`no_entity_key`、`partial_entity_coverage`、
   `missing_timestamps`、`unattributed_failures`（按"没有实体的失败事件数"计，只要有
   就报，不要求整包完全无实体）、`object_has_no_failures`、`requested_object_not_found`。
+- 时序型：`log_silence`（时间线里的空洞）、`non_monotonic_timestamps`（按原始字节顺序
+  发现时间戳倒退，即时钟回拨或多主机合并）。
 - 采集型：`truncated_events`、`truncated_logs` 等来自 `missing_information` 的条目。
 
 `object_has_no_failures` 是刻意加的：指定（或推断出）一个对象、但该对象没有任何失败

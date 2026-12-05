@@ -77,6 +77,13 @@ pub enum Command {
     Card(CardArgs),
 
     #[command(
+        about = "Compare two bundles: did the failure go away or just move?",
+        long_about = "Read two evidence bundles and describe the difference in failures: failing patterns that appeared, disappeared, or changed count, exit codes, failed tests, and the gaps each run reported.\n\nThis command is local-only and deterministic: it does not rerun the program, and identical inputs always produce identical output. Use it to check a fix before merging.",
+        after_help = "EXAMPLES:\n  Compare a failing run with the run after a fix:\n    runsift compare .runsift/runs/before .runsift/runs/after\n\n  Gate a CI step on the outcome:\n    runsift compare before after --json | jq -r .outcome\n\nOutcomes: resolved, regressed, improved, worsened, unchanged, indeterminate."
+    )]
+    Compare(CompareArgs),
+
+    #[command(
         about = "Serve read-only evidence and source tools over MCP stdio",
         long_about = "Run a Model Context Protocol server on stdin/stdout so an agent can query an evidence bundle and read the source files the failure points at.\n\nEvery tool is read-only: nothing is executed, no model is called, and no file is written. Exposed tools: bundle_overview, bundle_context, evidence_cite, evidence_search, evidence_query, diagnosis_card, code_read, code_grep.",
         after_help = "EXAMPLES:\n  Serve one bundle to an MCP client:\n    runsift mcp --bundle .runsift/runs/run_20260802_1234\n\n  Let each tool call name its own bundle:\n    runsift mcp"
@@ -534,11 +541,38 @@ pub struct CardArgs {
     #[arg(long = "entity", value_name = "KEY=VALUE", help_heading = "SCOPE")]
     pub entity: Vec<String>,
 
+    /// A known-good bundle from the same command; patterns it also failed on are marked recurring.
+    #[arg(long, value_name = "BUNDLE", help_heading = "SCOPE")]
+    pub baseline: Option<PathBuf>,
+
     /// Print JSON instead of Markdown.
     #[arg(long, help_heading = "OUTPUT")]
     pub json: bool,
 
     /// Write the Markdown card to this path instead of stdout; conflicts with --json.
+    #[arg(
+        short,
+        long,
+        value_name = "PATH",
+        conflicts_with = "json",
+        help_heading = "OUTPUT"
+    )]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CompareArgs {
+    /// The bundle captured before the fix.
+    pub before: PathBuf,
+
+    /// The bundle captured after the fix.
+    pub after: PathBuf,
+
+    /// Print JSON instead of Markdown.
+    #[arg(long, help_heading = "OUTPUT")]
+    pub json: bool,
+
+    /// Write the Markdown comparison to this path instead of stdout; conflicts with --json.
     #[arg(
         short,
         long,

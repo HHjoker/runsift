@@ -14,9 +14,9 @@ RunSift 是一个本地优先、模型无关的工程诊断上下文工具。它
 
 > [!IMPORTANT]
 > 项目目前处于早期开发阶段，证据格式和命令行参数在 `1.0` 之前可能调整。
-> Rust library API 目前也不保证稳定。RunSift `0.8` 生成的证据格式版本为 `5`，
-> 诊断上下文协议版本为 `3`，并继续读取 schema v2/v3/v4 证据包；协议 v2 的旧上下文
-> 也能被读取。
+> Rust library API 目前也不保证稳定。RunSift `0.9` 生成的证据格式版本为 `5`，
+> 诊断上下文协议版本为 `3`，对比结果协议版本为 `1`；继续读取 schema v2/v3/v4 证据包，
+> 协议 v2 的旧上下文也能被读取。
 
 ## 为什么需要 RunSift
 
@@ -75,6 +75,14 @@ CTest / 可执行程序
 | CI 兼容 | RunSift 返回被包装命令的退出码，不会掩盖失败 |
 | 信号保真 | 被信号 `N` 终止的命令以 `128 + N` 返回，而不是笼统的失败码 |
 | 保留策略 | `--keep failure` 或 `--keep never` 在成功时跳过诊断包写入 |
+| 结构化抽取 | 把 `key=value` 与 JSON-lines 的键变成可查询的事件字段 |
+| 字段查询 | 按字段、实体、级别或文本过滤；按级别、logger、线程、来源、模式、分钟或字段分组 |
+| 实体清单 | 列出日志里出现过哪些对象、每个对象有多少个不同取值 |
+| 诊断卡片 | 指出对象、首个失败事件、之前的告警，以及证据无法回答的问题 |
+| 失败链 | 把首因之后的事件分成 retry、cascade、recovery、terminal、progress |
+| 静默窗口 | 报出失败对象时间线里 30 秒以上的空洞 |
+| 基线对比 | `--baseline <bundle>` 把「新问题」和「旧毛病」区分开 |
+| 前后对比 | `compare <before> <after>` 给出 resolved / improved / unchanged / worsened / regressed / indeterminate |
 
 这些能力不依赖 AI，即使只用于压缩日志和整理失败现场也可以独立工作。
 
@@ -367,8 +375,32 @@ runsift card .runsift/runs/<run_id> --entity order_id=4821  # 从指定对象开
 
 卡片不调用模型、不执行任何命令。它先说明这份日志有多少结构可供分析，再指出失败落在
 哪个对象上，取最早失败的证据作为候选首因（并说明它前面还有多少条失败），列出首因前
-30 秒内的告警，重放该对象的时间线，汇总影响面，最后列出证据无法回答的问题。卡片里
-每个 ID 都能用 `runsift cite` 还原。
+30 秒内的告警，围绕首因重放该对象的时间线（而不是前 40 行），把首因之后的事件分成
+retry / cascade / recovery / terminal / progress，报出该对象时间线里 30 秒以上的静默
+窗口，给出基线时区分新问题与旧毛病，最后列出证据无法回答的问题。卡片里每个 ID 都能
+用 `runsift cite` 还原。
+
+```bash
+runsift card .runsift/runs/<run_id> --baseline .runsift/runs/<last_good_run>
+```
+
+卡片也不会把别的对象的失败算到你问的对象头上：`--entity order_id=404` 这个对象从头到
+尾都没失败时，`first_cause` 保持为空，卡片报 `requested_object_not_found`，而不是借用
+另一个对象的失败。
+
+### 对比修复前后
+
+```bash
+runsift compare .runsift/runs/<before> .runsift/runs/<after>
+runsift compare before/ after/ --json
+runsift compare before/ after/ -o comparison.md
+```
+
+对比只做证据比对：两个诊断包必须已经存在，不会重跑命令。输出结论（`resolved`、
+`improved`、`unchanged`、`worsened`、`regressed`，after 没采到事件时为
+`indeterminate`）、退出码变化、修好或弄坏的失败测试、失败事件数变化、出现/消失/数量
+变化的模式，以及关闭或新增的证据缺口。JSON 输出使用 `runsift.comparison` 协议版本
+`1`（见 [docs/compare-v1.md](docs/compare-v1.md)）。
 
 ### 在本地生成 AI 上下文
 
@@ -597,6 +629,7 @@ runsift mcp --bundle .runsift/runs/<run_id>
 | `evidence_cite` | 把单个证据 ID 还原成 artifact 原始字节 |
 | `evidence_search` | 搜索事件文本，包括 INFO 和未知级别 |
 | `evidence_query` | 在诊断包上执行字段/实体过滤并分组 |
+| `evidence_compare` | 对比两个诊断包，返回与 `runsift compare --json` 相同的 JSON |
 | `diagnosis_card` | 以 JSON 返回诊断卡片，可指定锚定对象 |
 | `code_read` | 读取栈帧 `file:line` 附近的源码行 |
 | `code_grep` | 用正则搜索源码，返回 `path:line` 命中 |
@@ -794,12 +827,12 @@ spdlog。
 - [ ] 显式问题锚点和时间窗口
 - [ ] 无时间戳轮转文件族推断
 
-### 阶段五：有界采集、结构化查询与 Agent 工具（当前）
+### 阶段五：有界采集、结构化查询与 Agent 工具（已交付到 0.9）
 
 - [x] `--max-events` 与 `--max-log-bytes`，并显式记录 `omitted_events` / `truncated_sources`
 - [x] `--log-format json-lines` 作为第二种结构化来源
 - [x] `RecordSource` 与采集循环解耦：接新格式不改采集代码
-- [x] 只读 MCP stdio 服务：`bundle_overview`、`bundle_context`、`evidence_cite`、`evidence_search`、`evidence_query`、`diagnosis_card`、`code_read`、`code_grep`
+- [x] 只读 MCP stdio 服务：`bundle_overview`、`bundle_context`、`evidence_cite`、`evidence_search`、`evidence_query`、`diagnosis_card`、`evidence_compare`、`code_read`、`code_grep`
 - [x] 从栈帧 `file:line` 绑定到源码
 - [x] `key=value` 抽取、`query`（过滤、分组、实体清单）与 `card` 结论视图
 - [x] 覆盖度裁决，以及解释「为什么这份日志没法分析」的显式缺口
@@ -808,7 +841,14 @@ spdlog。
 - [ ] `failure_chain` 产物，含停滞与空洞检测
 - [ ] `runsift compare <before> <after>` 验证闭环
 
-### 阶段六：通用生态
+### 阶段六：对比与协议稳定（当前）
+
+- [x] `runsift compare <before> <after>`，`runsift.comparison` 协议 `1`
+- [x] 卡片里的失败链、静默窗口、基线感知的模式计数
+- [x] 五份注入故障 fixture，断言 8000 token 上下文内能引用首因
+- [ ] 冻结证据、上下文与 MCP 协议，并给出迁移说明
+
+### 阶段七：通用生态
 
 - [ ] JUnit、pytest、cargo test 等适配器
 - [ ] CI 集成

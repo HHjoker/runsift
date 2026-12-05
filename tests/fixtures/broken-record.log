@@ -1,0 +1,7 @@
+[2026-08-02T10:00:00.000Z] [info] parser started batch_id=4821 file=seg-0042.dat
+[2026-08-02T10:00:00.120Z] [info] header read batch_id=4821 version=3 records=2048
+[2026-08-02T10:00:00.400Z] [warn] input sequence gap batch_id=4821 expected=1042 actual=1044 offset=8192
+[2026-08-02T10:00:00.420Z] [warn] invalid record length batch_id=4821 length=18 offset=8192
+[2026-08-02T10:00:00.500Z] [error] checksum mismatch batch_id=4821 offset=8192 expected=0x8f3a2b1c actual=0x00000000
+[2026-08-02T10:00:00.700Z] [error] parser failed batch_id=4821 status=failed records_ok=1041
+[2026-08-02T10:00:01.000Z] [critical] pipeline aborted batch_id=4821 status=abandoned

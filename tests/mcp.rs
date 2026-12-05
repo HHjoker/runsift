@@ -117,6 +117,7 @@ fn handshake_lists_the_read_only_tools() {
             "evidence_search",
             "evidence_query",
             "diagnosis_card",
+            "evidence_compare",
             "code_read",
             "code_grep"
         ]

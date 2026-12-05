@@ -1,0 +1,10 @@
+2026-09-01T03:00:00.000Z level=info msg="request accepted" request_id=r7f2 user_id=u55 route=/pay
+2026-09-01T03:00:00.150Z level=info msg="handler started" request_id=r7f2 stage=validate
+2026-09-01T03:00:05.000Z level=warn msg="pool exhausted" request_id=r7f2 waiting_ms=5000 active=0 idle=0 attempt=1
+2026-09-01T03:00:10.000Z level=warn msg="pool exhausted" request_id=r7f2 waiting_ms=10000 active=0 idle=0 attempt=2
+2026-09-01T03:00:15.000Z level=warn msg="pool exhausted" request_id=r7f2 waiting_ms=15000 active=0 idle=0 attempt=3
+2026-09-01T03:00:20.000Z level=warn msg="pool exhausted" request_id=r7f2 waiting_ms=20000 active=0 idle=0 attempt=4
+2026-09-01T03:00:25.000Z level=warn msg="pool exhausted" request_id=r7f2 waiting_ms=25000 active=0 idle=0 attempt=5
+2026-09-01T03:00:30.000Z level=error msg="acquire timeout" request_id=r7f2 code=POOL_TIMEOUT status=failed waited_ms=30000
+2026-09-01T03:00:30.010Z level=error msg="request failed" request_id=r7f2 status=failed code=POOL_TIMEOUT
+2026-09-01T03:00:30.020Z level=critical msg="request abandoned" request_id=r7f2 status=abandoned

@@ -10,9 +10,10 @@
 //! it back to the original bytes. Nothing here guesses: when the log cannot
 //! support a conclusion, the card reports the gap instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -41,6 +42,12 @@ const SIGNAL_WINDOW_SECONDS: i64 = 30;
 /// A message is already too long to read in a table past this many characters.
 const EXCERPT_CHARS: usize = 240;
 const MAX_SUMMARY_VALUES: usize = 8;
+const MAX_CHAIN: usize = 8;
+/// A gap this long inside one object's timeline is worth reporting even when
+/// the median gap is large; below it, ordinary idle time is not a stall.
+const MIN_STALL_SECONDS: i64 = 30;
+const MAX_STALLS: usize = 5;
+const STALL_MEDIAN_FACTOR: i64 = 10;
 
 #[derive(Debug, Serialize)]
 pub struct DiagnosisCard {
@@ -61,8 +68,17 @@ pub struct DiagnosisCard {
     /// Events of the timeline that did not fit; never silent truncation.
     #[serde(skip_serializing_if = "is_zero")]
     pub timeline_omitted: usize,
+    /// What happened after the first failure on the same object.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<ChainStep>,
+    /// Gaps in the object's timeline long enough to hide a step.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stalls: Vec<Stall>,
     pub impact: Impact,
     pub gaps: Vec<Gap>,
+    /// Comparison with a known-good bundle, when one was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +188,9 @@ pub struct PatternCount {
     pub template: String,
     pub severity: Severity,
     pub count: usize,
+    /// True when the same template also failed in the baseline bundle.
+    #[serde(skip_serializing_if = "is_false")]
+    pub baseline_seen: bool,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub event_id: String,
@@ -191,6 +210,37 @@ pub struct ValueCount {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ChainStep {
+    pub event_id: String,
+    pub observed_at: DateTime<Utc>,
+    pub seconds_after_cause: i64,
+    pub severity: Severity,
+    pub template: String,
+    pub message: String,
+    /// `retry`, `cascade`, `recovery`, or `terminal`.
+    pub relation: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Stall {
+    pub after_event_id: String,
+    pub before_event_id: String,
+    pub seconds: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Baseline {
+    pub correlation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub failing_patterns: usize,
+    /// Templates failing here that did not fail in the baseline.
+    pub new_patterns: Vec<String>,
+    /// Templates failing in the baseline that do not fail here.
+    pub resolved_patterns: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Gap {
     pub id: String,
     pub description: String,
@@ -200,7 +250,11 @@ pub struct Gap {
 pub fn run(args: CardArgs) -> Result<i32> {
     let bundle = EvidenceBundle::load(&args.bundle)?;
     let overrides = parse_pairs(&args.entity)?;
-    let card = build(&bundle, &overrides);
+    let baseline = match &args.baseline {
+        Some(path) => Some(EvidenceBundle::load(path)?),
+        None => None,
+    };
+    let card = build_with_baseline(&bundle, &overrides, baseline.as_ref());
 
     if args.json {
         crate::query::print_json(&serde_json::to_value(&card)?)?;
@@ -229,6 +283,15 @@ pub fn run(args: CardArgs) -> Result<i32> {
 }
 
 pub fn build(bundle: &EvidenceBundle, overrides: &[(String, String)]) -> DiagnosisCard {
+    build_with_baseline(bundle, overrides, None)
+}
+
+/// Build the card, optionally annotating patterns the baseline also failed on.
+pub fn build_with_baseline(
+    bundle: &EvidenceBundle,
+    overrides: &[(String, String)],
+    baseline: Option<&EvidenceBundle>,
+) -> DiagnosisCard {
     let events = &bundle.events;
     let coverage = coverage(events);
     let verdict = verdict(&coverage);
@@ -319,12 +382,40 @@ pub fn build(bundle: &EvidenceBundle, overrides: &[(String, String)]) -> Diagnos
         ),
     };
 
+    // What the object did after it first failed: a retry that worked, a
+    // cascade, or the terminal event that ends the record.
+    let scoped: Vec<&Event> = match &anchor_filter {
+        Some(filter) => events
+            .iter()
+            .filter(|event| filter.matches(event))
+            .collect(),
+        None => errors.clone(),
+    };
+    let chain = chain_after(first_cause.as_ref(), &scoped);
+    let stalls = stalls_in(&scoped);
+    let baseline_templates = baseline.map(failing_templates);
+    let baseline = baseline.map(|baseline| {
+        let before = failing_templates(baseline);
+        let after = failing_templates(bundle);
+        Baseline {
+            correlation_id: baseline.manifest.run_id.clone(),
+            exit_code: baseline
+                .manifest
+                .command
+                .as_ref()
+                .and_then(|command| command.exit_code),
+            failing_patterns: before.len(),
+            new_patterns: after.difference(&before).take(10).cloned().collect(),
+            resolved_patterns: before.difference(&after).take(10).cloned().collect(),
+        }
+    });
     let impact = impact(
         bundle,
         &errors,
         anchor.as_ref(),
         anchor_filter.as_ref(),
         events,
+        baseline_templates.as_ref(),
     );
     let gaps = gaps(
         bundle,
@@ -332,6 +423,7 @@ pub fn build(bundle: &EvidenceBundle, overrides: &[(String, String)]) -> Diagnos
         &errors,
         anchor.as_ref(),
         !overrides.is_empty(),
+        &stalls,
     );
 
     let mut card = DiagnosisCard {
@@ -347,14 +439,143 @@ pub fn build(bundle: &EvidenceBundle, overrides: &[(String, String)]) -> Diagnos
         signals,
         timeline,
         timeline_omitted,
+        chain,
+        stalls,
         impact,
         gaps,
+        baseline,
     };
     // A live bundle is redacted at capture time, but imported raw logs and
     // hand-written bundles may not be; the card is an output surface, so scrub
     // text that is still raw.
     scrub(&mut card, bundle.manifest.redacted);
     card
+}
+
+fn failing_templates(bundle: &EvidenceBundle) -> BTreeSet<String> {
+    bundle
+        .patterns
+        .iter()
+        .filter(|pattern| pattern.severity.priority() >= Severity::Error.priority())
+        .map(|pattern| pattern.template.clone())
+        .collect()
+}
+
+fn timestamp_of(event: &Event) -> DateTime<Utc> {
+    event.timestamp.unwrap_or(event.observed_at)
+}
+
+/// How the record continues after the first failure: a retry that moved on, a
+/// cascade of errors, a recovery, or the terminal event that ends the object.
+fn chain_after(cause: Option<&Cause>, scoped: &[&Event]) -> Vec<ChainStep> {
+    let Some(cause) = cause else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<&Event> = scoped.to_vec();
+    ordered.sort_by_key(|event| (timestamp_of(event), event.seq));
+    let Some(position) = ordered
+        .iter()
+        .position(|event| event.event_id == cause.event_id)
+    else {
+        return Vec::new();
+    };
+    let mut seen_error = false;
+    ordered
+        .iter()
+        .skip(position + 1)
+        .take(MAX_CHAIN)
+        .map(|event| {
+            let seconds_after_cause = (timestamp_of(event) - cause.observed_at)
+                .num_seconds()
+                .max(0);
+            let relation = if event.severity.priority() >= Severity::Error.priority() {
+                seen_error = true;
+                "cascade"
+            } else if is_retry(event) && !seen_error {
+                "retry"
+            } else if is_terminal(event) {
+                "terminal"
+            } else if seen_error && is_success(event) {
+                "recovery"
+            } else {
+                "progress"
+            };
+            ChainStep {
+                event_id: event.event_id.clone(),
+                observed_at: timestamp_of(event),
+                seconds_after_cause,
+                severity: event.severity,
+                template: template(event),
+                message: excerpt(&event.message),
+                relation,
+            }
+        })
+        .collect()
+}
+
+fn is_retry(event: &Event) -> bool {
+    const KEYS: [&str; 4] = ["attempt", "retry", "retries", "retry_count"];
+    event.fields.keys().any(|key| KEYS.contains(&key.as_str()))
+        || event.message.to_ascii_lowercase().contains("retry")
+}
+
+fn is_terminal(event: &Event) -> bool {
+    const STATE_KEYS: [&str; 4] = ["status", "state", "result", "phase"];
+    const TERMINAL: [&str; 8] = [
+        "abandoned",
+        "failed",
+        "failure",
+        "fatally",
+        "exit",
+        "shutdown",
+        "stopped",
+        "dead",
+    ];
+    event.severity == Severity::Critical
+        || event.fields.iter().any(|(key, value)| {
+            STATE_KEYS.contains(&key.as_str())
+                && TERMINAL.contains(&value.to_ascii_lowercase().as_str())
+        })
+}
+
+fn is_success(event: &Event) -> bool {
+    const STATE_KEYS: [&str; 4] = ["status", "state", "result", "outcome"];
+    const SUCCESS: [&str; 5] = ["ok", "success", "succeeded", "done", "recovered"];
+    event.fields.iter().any(|(key, value)| {
+        STATE_KEYS.contains(&key.as_str()) && SUCCESS.contains(&value.to_ascii_lowercase().as_str())
+    })
+}
+
+/// Silent windows inside one object's flow: gaps far larger than the object's
+/// usual cadence, where a missing log line can hide the actual cause.
+fn stalls_in(scoped: &[&Event]) -> Vec<Stall> {
+    let mut ordered: Vec<&Event> = scoped.to_vec();
+    ordered.sort_by_key(|event| (timestamp_of(event), event.seq));
+    if ordered.len() < 3 {
+        return Vec::new();
+    }
+    let gaps: Vec<i64> = ordered
+        .windows(2)
+        .map(|pair| (timestamp_of(pair[1]) - timestamp_of(pair[0])).num_seconds())
+        .collect();
+    let mut positive: Vec<i64> = gaps.iter().copied().filter(|gap| *gap > 0).collect();
+    if positive.is_empty() {
+        return Vec::new();
+    }
+    positive.sort_unstable();
+    let median = positive[positive.len() / 2];
+    let threshold = MIN_STALL_SECONDS.max(median.saturating_mul(STALL_MEDIAN_FACTOR));
+    ordered
+        .windows(2)
+        .zip(gaps)
+        .filter(|(_, gap)| *gap >= threshold)
+        .take(MAX_STALLS)
+        .map(|(pair, gap)| Stall {
+            after_event_id: pair[0].event_id.clone(),
+            before_event_id: pair[1].event_id.clone(),
+            seconds: gap,
+        })
+        .collect()
 }
 
 fn coverage(events: &[Event]) -> Coverage {
@@ -702,6 +923,7 @@ fn impact(
     anchor: Option<&Anchor>,
     filter: Option<&AnchorFilter<'_>>,
     events: &[Event],
+    baseline: Option<&BTreeSet<String>>,
 ) -> Impact {
     // Distinct values of the anchor key among failing events: the width of the
     // failure, not the traffic of the object.
@@ -760,6 +982,7 @@ fn impact(
             template: pattern.template.clone(),
             severity: pattern.severity,
             count: pattern.count,
+            baseline_seen: baseline.is_some_and(|seen| seen.contains(&pattern.template)),
             first_seen_at: pattern.first_observed_at,
             last_seen_at: pattern.last_observed_at,
             event_id: pattern
@@ -851,6 +1074,7 @@ fn gaps(
     errors: &[&Event],
     anchor: Option<&Anchor>,
     requested: bool,
+    stalls: &[Stall],
 ) -> Vec<Gap> {
     let mut gaps: Vec<Gap> = base_missing_information(bundle)
         .into_iter()
@@ -935,6 +1159,50 @@ fn gaps(
             impact: "The card cannot describe an object the logs do not mention".to_owned(),
         });
     }
+    if !stalls.is_empty() {
+        let longest = stalls
+            .iter()
+            .map(|stall| stall.seconds)
+            .max()
+            .unwrap_or_default();
+        gaps.push(Gap {
+            id: "log_silence".to_owned(),
+            description: format!(
+                "{} gap(s) of 30s or more in the object's timeline, longest {longest}s",
+                stalls.len()
+            ),
+            impact: "Steps between these events were not logged, so the cause may sit in a silent window".to_owned(),
+        });
+    }
+    // Events are stored in timestamp order, so a backwards clock can only be
+    // seen in the order the bytes appeared: group by source and walk offsets.
+    let mut by_source: BTreeMap<&PathBuf, Vec<&Event>> = BTreeMap::new();
+    for event in &bundle.events {
+        by_source
+            .entry(&event.evidence.source_path)
+            .or_default()
+            .push(event);
+    }
+    let mut out_of_order = 0usize;
+    for events in by_source.values_mut() {
+        events.sort_by_key(|event| evidence_offset(event));
+        for pair in events.windows(2) {
+            if let (Some(previous), Some(next)) = (pair[0].timestamp, pair[1].timestamp)
+                && next < previous
+            {
+                out_of_order += 1;
+            }
+        }
+    }
+    if out_of_order > 0 {
+        gaps.push(Gap {
+            id: "non_monotonic_timestamps".to_owned(),
+            description: format!(
+                "{out_of_order} event(s) carry a timestamp earlier than the event before them"
+            ),
+            impact: "The clock moved backwards or logs from several hosts were merged; trust the sequence only after checking clock sync".to_owned(),
+        });
+    }
     let unattributed = errors.iter().filter(|event| !has_entity(event)).count();
     if unattributed > 0 {
         gaps.push(Gap {
@@ -952,6 +1220,10 @@ fn gap_from_missing(missing: MissingInformation) -> Gap {
         description: missing.description,
         impact: missing.impact,
     }
+}
+
+fn evidence_offset(event: &Event) -> u64 {
+    event.evidence.byte_start
 }
 
 fn has_entity(event: &Event) -> bool {
@@ -1038,6 +1310,10 @@ fn all_severities() -> Vec<Severity> {
         Severity::Trace,
         Severity::Unknown,
     ]
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1225,6 +1501,21 @@ pub fn render(card: &DiagnosisCard) -> String {
         }
     }
 
+    if !card.chain.is_empty() {
+        out.push_str("\n## After the failure\n\n");
+        for step in &card.chain {
+            out.push_str(&format!(
+                "- +{}s `{}` {} [{}] {} — {}\n",
+                step.seconds_after_cause,
+                step.event_id,
+                step.observed_at.format("%H:%M:%S%.3f"),
+                step.relation,
+                step.severity.label(),
+                step.message
+            ));
+        }
+    }
+
     if !card.timeline.is_empty() {
         out.push_str("\n## Timeline\n\n");
         if card.timeline_omitted > 0 {
@@ -1244,6 +1535,16 @@ pub fn render(card: &DiagnosisCard) -> String {
         }
     }
 
+    if !card.stalls.is_empty() {
+        out.push_str("\n## Gaps in the timeline\n\n");
+        for stall in &card.stalls {
+            out.push_str(&format!(
+                "- {}s between `{}` and `{}`\n",
+                stall.seconds, stall.after_event_id, stall.before_event_id
+            ));
+        }
+    }
+
     out.push_str("\n## Impact\n\n");
     if card.impact.affected_entity_values > 0 {
         out.push_str(&format!(
@@ -1258,11 +1559,16 @@ pub fn render(card: &DiagnosisCard) -> String {
         out.push_str("\nTop failing patterns:\n\n");
         for pattern in &card.impact.top_patterns {
             out.push_str(&format!(
-                "- {}× {} `{}` (first `{}`)\n",
+                "- {}× {} `{}` (first `{}`){} \n",
                 pattern.count,
                 pattern.severity.label(),
                 pattern.template,
-                pattern.event_id
+                pattern.event_id,
+                if pattern.baseline_seen {
+                    " (recurring in the baseline)"
+                } else {
+                    ""
+                }
             ));
         }
     }
@@ -1288,6 +1594,28 @@ pub fn render(card: &DiagnosisCard) -> String {
                 "- `{}`: {} distinct values — {}\n",
                 key.key, key.distinct_values, busiest
             ));
+        }
+    }
+
+    if let Some(baseline) = &card.baseline {
+        out.push_str("\n## Baseline\n\n");
+        out.push_str(&format!(
+            "- `{}` — {} failing pattern(s), exit code {}\n",
+            baseline.correlation_id,
+            baseline.failing_patterns,
+            baseline
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "unknown".to_owned())
+        ));
+        if baseline.new_patterns.is_empty() && baseline.resolved_patterns.is_empty() {
+            out.push_str("- the failure set is identical to the baseline\n");
+        }
+        for template in &baseline.new_patterns {
+            out.push_str(&format!("- new: `{template}`\n"));
+        }
+        for template in &baseline.resolved_patterns {
+            out.push_str(&format!("- no longer failing: `{template}`\n"));
         }
     }
 
@@ -1362,6 +1690,17 @@ impl DiagnosisCard {
                 "errors": anchor.errors,
                 "authoritative": anchor.authoritative,
             })),
+            "after_the_failure": self.chain.iter().map(|step| json!({
+                "event_id": step.event_id,
+                "seconds_after_cause": step.seconds_after_cause,
+                "relation": step.relation,
+                "message": step.message,
+            })).collect::<Vec<_>>(),
+            "silent_windows": self.stalls.iter().map(|stall| json!({
+                "after_event_id": stall.after_event_id,
+                "before_event_id": stall.before_event_id,
+                "seconds": stall.seconds,
+            })).collect::<Vec<_>>(),
             "before_the_failure": self.signals.iter().map(|signal| json!({
                 "event_id": signal.event_id,
                 "observed_at": signal.observed_at,
@@ -1378,6 +1717,13 @@ impl DiagnosisCard {
                 "id": gap.id,
                 "description": gap.description,
             })).collect::<Vec<_>>(),
+            "baseline": self.baseline.as_ref().map(|baseline| json!({
+                "correlation_id": baseline.correlation_id,
+                "exit_code": baseline.exit_code,
+                "failing_patterns": baseline.failing_patterns,
+                "new_patterns": baseline.new_patterns,
+                "resolved_patterns": baseline.resolved_patterns,
+            })),
         })
     }
 }

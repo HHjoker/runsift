@@ -195,6 +195,18 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "evidence_compare",
+            "description": "Compare two bundles and report whether a failure was resolved, regressed, improved, or unchanged: failing patterns appeared/disappeared, exit codes, failed tests, and gaps. Use it to verify a fix instead of rerunning anything.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before": { "type": "string", "description": "Bundle captured before the fix." },
+                    "after": { "type": "string", "description": "Bundle captured after the fix." }
+                },
+                "required": ["before", "after"]
+            }
+        },
+        {
             "name": "code_read",
             "description": "Read source lines around a location, for the file:line a stack frame or log line points at.",
             "inputSchema": {
@@ -311,6 +323,16 @@ fn call_tool(params: &Value, default_bundle: Option<&Path>) -> Result<Value> {
             let card = crate::card::build(&evidence, &entities);
             Ok(tool_text(&serde_json::to_string_pretty(
                 &serde_json::to_value(&card)?,
+            )?))
+        }
+        "evidence_compare" => {
+            let before = string_argument(&arguments, "before")?;
+            let after = string_argument(&arguments, "after")?;
+            let before_bundle = EvidenceBundle::load(Path::new(&before))?;
+            let after_bundle = EvidenceBundle::load(Path::new(&after))?;
+            let comparison = crate::compare::compare(&before_bundle, &after_bundle);
+            Ok(tool_text(&serde_json::to_string_pretty(
+                &serde_json::to_value(&comparison)?,
             )?))
         }
         "code_read" => {

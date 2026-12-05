@@ -40,6 +40,27 @@ runsift investigate .runsift/cases/batch-demo --question 'A17 的差额出现在
 结合进度及重复采样判断持续停滞。之后接入 Release 崩溃报告或 dump，
 按构建标识匹配同一次发布归档的符号。
 
+## v0.9.0 已交付：失败链、静默窗口、基线与前后对比
+
+0.9 解决「修了之后到底好没好」：
+
+- 卡片增加 `chain`：首因之后的事件按 retry / cascade / recovery / terminal / progress
+  分类，`seconds_after_cause` 给出相对时间。
+- 卡片增加 `stalls`：同一对象时间线里 ≥30 秒、且超过 10 倍中位间隔的空洞，上限 5 条；
+  同时报 `log_silence` 缺口。
+- 时钟回拨检测改为按原始字节顺序（`evidence.byte_start`）而非时间戳顺序，报
+  `non_monotonic_timestamps`。
+- `card --baseline <bundle>`：失败模板标 `baseline_seen`，并给出 new / resolved 列表。
+- `runsift compare <before> <after>`：结论 resolved / improved / unchanged / worsened /
+  regressed / indeterminate，附退出码、失败测试修复/弄坏、失败事件数、模式增删改、
+  缺口关闭/新增；JSON 走 `runsift.comparison` 协议 `1`（[compare-v1.md](compare-v1.md)）。
+- MCP 增加 `evidence_compare`。
+- `tests/fixtures/` 五份注入故障日志（坏记录、连接池耗尽、重试风暴、静默丢弃、时钟回拨），
+  `tests/fixtures.rs` 断言：裁决 strong、锚点正确、首因可引用（8000 token 内）、
+  期望缺口出现、卡片输出确定性。
+
+`0.9.0` 不做：自动重跑、基线的自动发现（必须显式给 `--baseline`）、跨语言符号化。
+
 ## v0.8.0 已交付：结构化查询与诊断卡片
 
 0.8 解决的是「日志读不出结论」：抽取层把 `key=value` 与 JSON 字段变成类型化字段，

@@ -1,0 +1,5 @@
+2026-12-03T09:00:00.000Z level=info msg="job started" job_id=job-31 stage=extract
+2026-12-03T09:00:05.000Z level=info msg="extract done" job_id=job-31 records=51200
+2026-12-03T09:00:10.000Z level=info msg="transform started" job_id=job-31 stage=transform
+2026-12-03T09:01:40.000Z level=error msg="transform failed" job_id=job-31 code=E_IO status=failed
+2026-12-03T09:01:45.000Z level=critical msg="job abandoned" job_id=job-31 status=abandoned

@@ -1,0 +1,11 @@
+2026-11-02T12:00:00.000Z level=info msg="dispatch start" task_id=t-88 queue=billing
+2026-11-02T12:00:01.000Z level=warn msg="upstream 503" task_id=t-88 attempt=1 status=retry code=503
+2026-11-02T12:00:02.000Z level=warn msg="upstream 503" task_id=t-88 attempt=2 status=retry code=503
+2026-11-02T12:00:03.500Z level=warn msg="upstream 503" task_id=t-88 attempt=3 status=retry code=503
+2026-11-02T12:00:05.500Z level=warn msg="upstream 503" task_id=t-88 attempt=4 status=retry code=503
+2026-11-02T12:00:08.000Z level=warn msg="upstream 503" task_id=t-88 attempt=5 status=retry code=503
+2026-11-02T12:00:11.000Z level=warn msg="upstream 503" task_id=t-88 attempt=6 status=retry code=503
+2026-11-02T12:00:15.000Z level=warn msg="upstream 503" task_id=t-88 attempt=7 status=retry code=503
+2026-11-02T12:00:20.000Z level=warn msg="upstream 503" task_id=t-88 attempt=8 status=retry code=503
+2026-11-02T12:00:26.000Z level=error msg="upstream failed" task_id=t-88 attempt=9 status=failed code=503
+2026-11-02T12:00:26.010Z level=critical msg="task abandoned" task_id=t-88 status=abandoned retries=9

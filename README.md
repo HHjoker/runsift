@@ -18,9 +18,10 @@ and downstream AI concise, verifiable evidence of what happened.
 > [!IMPORTANT]
 > RunSift is at an early stage. Evidence schemas and command-line options may
 > change before `1.0`. The Rust library API is also experimental. RunSift
-> `0.8` writes evidence schema version `5` and diagnostic-context protocol
-> version `3`. Bundles with schema version `2`, `3`, and `4` remain readable,
-> and contexts written with protocol version `2` are still accepted.
+> `0.9` writes evidence schema version `5`, diagnostic-context protocol version
+> `3`, and comparison protocol version `1`. Bundles with schema version `2`,
+> `3`, and `4` remain readable, and contexts written with protocol version `2`
+> are still accepted.
 
 ## Why RunSift?
 
@@ -78,6 +79,14 @@ local evidence bundle
 | CI compatibility | Returns the wrapped command's exit code |
 | Signal fidelity | A command killed by signal `N` exits as `128 + N`, not as a generic failure |
 | Retention control | `--keep failure` or `--keep never` skips writing a bundle for successful runs |
+| Structured extraction | Turns `key=value` pairs and JSON-lines keys into queryable event fields |
+| Field queries | Filters by field, entity, severity, or text; groups by severity, logger, thread, source, pattern, minute, or field |
+| Entity listing | Reports which objects appear in the log and how many values each one has |
+| Diagnosis card | Names the object, the first failing event, the warnings before it, and what the evidence cannot answer |
+| Failure chain | Classifies the events after the first cause as retry, cascade, recovery, terminal, or progress |
+| Silent windows | Reports gaps of 30 seconds or more inside the failing object's own timeline |
+| Baseline comparison | `--baseline <bundle>` marks patterns that are recurring rather than new |
+| Before/after comparison | `compare <before> <after>` states resolved, improved, unchanged, worsened, regressed, or indeterminate |
 
 These features are useful without an AI model. RunSift can be used purely as a
 failed-run organizer and log compactor.
@@ -338,8 +347,38 @@ The card is built without a model and without executing anything. It states how
 much of the log is structured enough to analyze, names the object the failure
 falls on, picks the earliest failing event as a candidate cause (and says how
 many failures preceded it), lists warnings within thirty seconds before it,
-replays that object's timeline, summarizes the impact, and lists what the
-evidence cannot answer. Every ID in the card resolves through `runsift cite`.
+replays that object's timeline around the cause (instead of the first forty
+lines), classifies what happened afterwards as retry, cascade, recovery,
+terminal, or progress, reports silent windows of thirty seconds or more inside
+that object's own timeline, separates new failures from recurring ones when a
+baseline bundle is given, and lists what the evidence cannot answer. Every ID in
+the card resolves through `runsift cite`.
+
+```bash
+runsift card .runsift/runs/<run_id> --baseline .runsift/runs/<last_good_run>
+```
+
+The card also refuses to blame the wrong object: with an explicit
+`--entity order_id=404` that never fails, `first_cause` stays empty and the
+card reports `requested_object_not_found` instead of borrowing another object's
+failure.
+
+### Compare a fix against the failing run
+
+```bash
+runsift compare .runsift/runs/<before> .runsift/runs/<after>
+runsift compare before/ after/ --json
+runsift compare before/ after/ -o comparison.md
+```
+
+The comparison is evidence-only: both bundles must already exist, and no
+command is re-run. It reports the outcome (`resolved`, `improved`, `unchanged`,
+`worsened`, `regressed`, or `indeterminate` when the after-run captured no
+events), the exit-code change, failed test cases that were fixed or broken, the
+number of failing events, the patterns that appeared, disappeared, or changed
+count, and the gaps that were closed or introduced. JSON output uses
+`runsift.comparison` protocol version `1` (see
+[docs/compare-v1.md](docs/compare-v1.md)).
 
 ### Build AI-ready context locally
 
@@ -588,6 +627,7 @@ runsift mcp --bundle .runsift/runs/<run_id>
 | `evidence_cite` | Resolve one evidence ID to the exact artifact bytes |
 | `evidence_search` | Search event messages, including INFO and unknown levels |
 | `evidence_query` | Run a field/entity filter with grouping over the bundle |
+| `evidence_compare` | Compare two bundles and return the same JSON as `runsift compare --json` |
 | `diagnosis_card` | Return the diagnosis card as JSON, optionally anchored on an entity |
 | `code_read` | Read source lines around a stack-frame `file:line` |
 | `code_grep` | Search source with a regular expression and return `path:line` hits |
@@ -811,7 +851,7 @@ require replacing spdlog or modifying C++ business logic.
 - [ ] Explicit incident anchors and time windows
 - [ ] Rotation-family inference without timestamps
 
-### Phase five: bounded capture, structured queries, and agent tools — current
+### Phase five: bounded capture, structured queries, and agent tools — delivered through 0.9
 
 - [x] `--max-events` and `--max-log-bytes` with explicit `omitted_events` / `truncated_sources`
 - [x] `--log-format json-lines` as the second structured source
@@ -825,7 +865,15 @@ require replacing spdlog or modifying C++ business logic.
 - [ ] `failure_chain` product with stall and gap detection
 - [ ] `runsift compare <before> <after>` verification loop
 
-### Phase six: general ecosystem
+### Phase six: comparison and protocol stability — current
+
+- `runsift compare <before> <after>` with `runsift.comparison` protocol `1`
+- Failure chains, silent windows, and baseline-aware pattern counts in the card
+- Five injected-fault fixtures that assert first-cause recall inside an
+  8,000-token context
+- Frozen evidence, context, and MCP protocols with a migration guide
+
+### Phase seven: general ecosystem
 
 - [ ] JUnit, pytest, and cargo test adapters
 - [ ] CI integrations

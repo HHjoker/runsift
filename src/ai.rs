@@ -395,6 +395,35 @@ pub fn build_context(bundle: &EvidenceBundle, token_budget: usize) -> Result<Dia
     // broken contract (and `analyze` would reject it), so those candidates are
     // ordered first, ahead of evidence that only scores higher.
     if !diagnosis_ids.is_empty() {
+        // The chain can name events that the general ranking skips, such as a
+        // progress message that only matters because it followed the first
+        // cause. Promote them explicitly instead of failing the budget.
+        let known: HashSet<String> = candidates
+            .iter()
+            .map(|candidate| candidate.evidence.evidence_id.clone())
+            .collect();
+        for event_id in &diagnosis_ids {
+            if known.contains(event_id) {
+                continue;
+            }
+            if let Some(event) = bundle
+                .events
+                .iter()
+                .find(|event| &event.event_id == event_id)
+            {
+                candidates.push(candidate(
+                    event.event_id.clone(),
+                    "event",
+                    130,
+                    truncate(&event.message, 4_000),
+                    format!(
+                        "{}:{}-{}",
+                        event.evidence.artifact, event.evidence.byte_start, event.evidence.byte_end
+                    ),
+                    Vec::new(),
+                ));
+            }
+        }
         let (mut cited, rest): (Vec<Candidate>, Vec<Candidate>) = candidates
             .into_iter()
             .partition(|candidate| diagnosis_ids.contains(&candidate.evidence.evidence_id));

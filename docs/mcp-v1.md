@@ -44,7 +44,8 @@ runsift mcp --bundle .runsift/runs/<run_id>
 | `evidence_cite` | `evidence_id`, `bundle?`, `max_chars?` | The citation record: kind, source path, byte range, artifact, related IDs, original text with `truncated` flag |
 | `evidence_search` | `text`, `bundle?`, `limit?` (1-100) | Matching events in bundle order, including INFO and unknown levels |
 | `evidence_query` | `fields?`, `entities?`, `min_severity?`, `grep?`, `since?`, `until?`, `group_by?`, `entity_keys?`, `limit?`, `bundle?` | The same answer as `runsift query --json`: filter echo, matched and returned counts, groups, matching events with evidence IDs. Unknown arguments are rejected instead of ignored |
-| `diagnosis_card` | `entities?` (`["order_id=4821"]`), `bundle?` | The `runsift card` JSON: verdict, coverage, symptom, anchor, first cause, signals, timeline, impact, gaps |
+| `diagnosis_card` | `entities?` (`["order_id=4821"]`), `bundle?` | The `runsift card` JSON: verdict, coverage, symptom, anchor, first cause, signals, timeline, failure chain, silent windows, impact, baseline, gaps |
+| `evidence_compare` | `before`, `after` (both required), `bundle?` | The same JSON as `runsift compare --json`: `runsift.comparison` protocol `1`, outcome, exit-code/test/event/pattern/gap changes |
 | `code_read` | `path`, `line?`, `context_lines?` (0-200) | Numbered source lines around the location, capped at 100 KB |
 | `code_grep` | `pattern`, `path?`, `limit?` (1-100) | `path:line` hits, skipping `.git`, `target`, `node_modules`, `.runsift`, `dist`, and `build` |
 
@@ -56,6 +57,9 @@ runsift mcp --bundle .runsift/runs/<run_id>
 - `evidence_search` exists because earlier interfaces only surfaced WARN+ and
   failed tests; many incidents are explained by an INFO line just before the
   failure.
+- `evidence_compare` is evidence-only: it never re-runs either command, so it
+  cannot fake a fix. Its outcome is a statement about captured evidence, not a
+  test verdict.
 - `code_read` and `code_grep` are the "code binding" half of the loop: stack
   frames already carry `file:line`, and these tools let the agent verify the
   claim against the source revision recorded in the bundle.

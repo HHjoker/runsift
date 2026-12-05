@@ -4,6 +4,7 @@ pub mod capture;
 pub mod card;
 pub mod cite;
 pub mod cli;
+pub mod compare;
 pub mod crash;
 pub mod diagnostics;
 pub mod fields;
