@@ -146,6 +146,29 @@ fn valid_analysis() -> Value {
     })
 }
 
+fn diagnosis_ids(value: &serde_json::Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    fn walk(value: &serde_json::Value, ids: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "event_id" {
+                        if let Some(id) = child.as_str() {
+                            ids.push(id.to_owned());
+                        }
+                    } else {
+                        walk(child, ids);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, ids)),
+            _ => {}
+        }
+    }
+    walk(value, &mut ids);
+    ids
+}
+
 #[test]
 fn builds_budgeted_context_with_facts_and_explicit_gaps() {
     let directory = create_bundle("ai-context");
@@ -180,6 +203,13 @@ fn builds_budgeted_context_with_facts_and_explicit_gaps() {
     // The context opens with the card's conclusion, not just raw events.
     let diagnosis = context.diagnosis.as_ref().expect("diagnosis section");
     assert_eq!(diagnosis["first_cause"]["event_id"], "evt_bad_length");
+    // A model that repeats the card's conclusion must be able to cite it.
+    for id in diagnosis_ids(diagnosis) {
+        assert!(
+            context.response_contract.allowed_evidence_ids.contains(&id),
+            "{id} is cited by the diagnosis but not allowed"
+        );
+    }
     assert!(diagnosis["verdict"].is_string());
     assert!(diagnosis["gaps"].is_array());
 
