@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::fields::is_entity_key;
 use crate::logs::stable_id;
 use crate::model::{Event, Pattern};
 
@@ -31,7 +32,7 @@ pub fn aggregate(events: &[Event]) -> Vec<Pattern> {
     for event in events {
         // A parsed timestamp is the real observation time; `observed_at` is the
         // collection time, which is identical for every event of a run.
-        let template = normalize(&event.message);
+        let template = normalize_with_fields(&event.message, &event.fields);
         let key = format!("{:?}:{template}", event.severity);
         let pattern_id = stable_id("pat", &key);
         let event_time = event.timestamp.unwrap_or(event.observed_at);
@@ -71,11 +72,82 @@ pub fn aggregate(events: &[Event]) -> Vec<Pattern> {
 }
 
 pub fn normalize(message: &str) -> String {
+    normalize_with_fields(message, &BTreeMap::new())
+}
+
+/// Normalize a message into a template, collapsing the values of structured
+/// fields first.
+///
+/// Without this, `order 4821 charged` and `order 9355 charged` are two patterns,
+/// so a log with 500 orders reports 500 distinct behaviours and no distribution.
+/// Replacing a field value with `<key>` keeps the shape of the line while
+/// grouping the volatile part, and the field itself stays queryable for the
+/// distribution.
+pub fn normalize_with_fields(message: &str, fields: &BTreeMap<String, String>) -> String {
     let message = message.lines().next().unwrap_or(message);
-    let value = TIMESTAMP.replace_all(message, "<timestamp>");
+    let mut collapsed = message.to_owned();
+    let mut pairs: Vec<(&String, &String)> = fields
+        .iter()
+        .filter(|(key, field_value)| is_volatile(key, field_value))
+        .collect();
+    // Longest value first so `4821` is replaced before `821`.
+    pairs.sort_by_key(|(_, field_value)| std::cmp::Reverse(field_value.len()));
+    for (key, field_value) in pairs {
+        collapsed = replace_token(&collapsed, field_value, &format!("<{key}>"));
+    }
+    let value = TIMESTAMP.replace_all(&collapsed, "<timestamp>");
     let value = UUID.replace_all(&value, "<uuid>");
     let value = IPV4.replace_all(&value, "<ip>");
     let value = HEX.replace_all(&value, "<hex>");
     let value = NUMBER.replace_all(&value, "<num>");
     SPACES.replace_all(value.trim(), " ").into_owned()
+}
+
+/// Values worth replacing in a template: identifiers and values that carry
+/// digits. Ordinary words (`state=error`) are left alone, because replacing
+/// every occurrence of "error" loses more than it groups.
+fn is_volatile(key: &str, value: &str) -> bool {
+    value.len() >= 3
+        && value.len() <= 64
+        && !value.starts_with('<')
+        && !value.chars().any(char::is_whitespace)
+        && (is_entity_key(key) || value.chars().any(|character| character.is_ascii_digit()))
+}
+
+fn is_word(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+fn replace_token(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !text.contains(needle) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(needle) {
+        let (before, from_match) = rest.split_at(index);
+        let after = &from_match[needle.len()..];
+        let left_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|value| !is_word(value));
+        let right_ok = after.chars().next().is_none_or(|value| !is_word(value));
+        if left_ok && right_ok {
+            out.push_str(before);
+            out.push_str(replacement);
+            rest = after;
+        } else {
+            // Not a whole token: keep one character and keep searching.
+            let boundary = from_match
+                .char_indices()
+                .nth(1)
+                .map(|(index, _)| index)
+                .unwrap_or(from_match.len());
+            let (keep, tail) = from_match.split_at(boundary);
+            out.push_str(keep);
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
 }

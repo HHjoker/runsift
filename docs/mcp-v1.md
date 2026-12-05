@@ -35,9 +35,11 @@ runsift mcp --bundle .runsift/runs/<run_id>
 | Tool | Arguments | Returns |
 |---|---|---|
 | `bundle_overview` | `bundle?` | Compact manifest: capture mode, run/case ID, command and exit code, Git, sources with sizes and SHA-256, event/pattern/test/diagnostic counts, `omitted_events`, `truncated_sources`, `stale_inputs`, artifacts |
-| `bundle_context` | `bundle?`, `token_budget?` (min 600) | Diagnostic context protocol v2 JSON (facts, hypotheses, missing information, ranked evidence, response contract) |
+| `bundle_context` | `bundle?`, `token_budget?` (min 600) | Diagnostic context protocol v3 JSON (diagnosis, facts, hypotheses, missing information, ranked evidence, response contract) |
 | `evidence_cite` | `evidence_id`, `bundle?`, `max_chars?` | The citation record: kind, source path, byte range, artifact, related IDs, original text with `truncated` flag |
 | `evidence_search` | `text`, `bundle?`, `limit?` (1-100) | Matching events in bundle order, including INFO and unknown levels |
+| `evidence_query` | `fields?`, `entities?`, `min_severity?`, `grep?`, `since?`, `until?`, `group_by?`, `entity_keys?`, `limit?`, `bundle?` | The same answer as `runsift query --json`: filter echo, matched and returned counts, groups, matching events with evidence IDs. Unknown arguments are rejected instead of ignored |
+| `diagnosis_card` | `entities?` (`["order_id=4821"]`), `bundle?` | The `runsift card` JSON: verdict, coverage, symptom, anchor, first cause, signals, timeline, impact, gaps |
 | `code_read` | `path`, `line?`, `context_lines?` (0-200) | Numbered source lines around the location, capped at 100 KB |
 | `code_grep` | `pattern`, `path?`, `limit?` (1-100) | `path:line` hits, skipping `.git`, `target`, `node_modules`, `.runsift`, `dist`, and `build` |
 

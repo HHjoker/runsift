@@ -40,6 +40,17 @@ runsift investigate .runsift/cases/batch-demo --question 'A17 的差额出现在
 结合进度及重复采样判断持续停滞。之后接入 Release 崩溃报告或 dump，
 按构建标识匹配同一次发布归档的符号。
 
+## v0.8.0 已交付：结构化查询与诊断卡片
+
+0.8 解决的是「日志读不出结论」：抽取层把 `key=value` 与 JSON 字段变成类型化字段，
+查询层能按对象、按字段聚合，卡片层给出症状、锚点对象、候选首因、前兆、时间线、影响面
+和缺口，并把结论放进 `ai/context.json` 的 `diagnosis` 段（协议 v3）。
+
+判据与阈值见 [日志有效性判据与诊断卡片设计](log-analysis-design.zh-CN.md)。
+
+`0.8.0` 不做：基线 diff（"这是新问题吗"仍需人判断）、`compare <before> <after>`、
+`failure_chain` 产物、停滞检测、注入故障 fixtures 入库（计划随 0.9）。
+
 ## v0.7.0 已交付：有界采集与 MCP 工具面
 
 海量日志先止血再谈分析：`--max-events` 与 `--max-log-bytes` 给内存设硬上限，

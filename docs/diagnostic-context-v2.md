@@ -1,8 +1,11 @@
 # RunSift diagnostic context protocol v2
 
+> Superseded by [protocol v3](diagnostic-context-v3.md), which adds the
+> `diagnosis` section. Version `2` contexts remain readable.
+
 `runsift.diagnostic-context` version `2` is the stable handoff for both live
 captures and historical incident imports. It is generated from evidence schema
-versions `2` through `5`; new RunSift `0.7` bundles use schema version `5`.
+versions `2` through `5`; new RunSift bundles use schema version `5`.
 
 ## Invariants
 

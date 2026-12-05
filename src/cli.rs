@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::model::Severity;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "runsift",
@@ -59,6 +61,20 @@ pub enum Command {
         after_help = "EXAMPLES:\n  Show the bytes behind one event:\n    runsift cite .runsift/runs/<run_id> evt_1a2b3c4d\n\n  Machine-readable citation for an agent or CI tool:\n    runsift cite .runsift/runs/<run_id> pat_9f8e7d6c --json\n\nEvidence IDs come from ai/context.json, events.jsonl, patterns.json, tests.json, diagnostics.json, or crash.json."
     )]
     Cite(CiteArgs),
+
+    #[command(
+        about = "Query an evidence bundle by structured fields and aggregate the result",
+        long_about = "Answer a narrow question about a bundle: which error codes appeared, how many distinct orders failed, what one order did from start to finish.\n\nFilters match structured event fields extracted from key=value pairs and JSON lines, so a large log becomes a table you can group instead of text you have to read. This command is local-only and read-only.",
+        after_help = "EXAMPLES:\n  Which error codes appeared?\n    runsift query .runsift/cases/field-4821 --group-by field:code\n\n  Follow one order through the run:\n    runsift query .runsift/cases/field-4821 --entity order_id=4821\n\n  What can this log be traced by at all?\n    runsift query .runsift/cases/field-4821 --entities\n\nAn empty result usually means the log carries no structured field for that key; run `--entities` to see what is available."
+    )]
+    Query(QueryArgs),
+
+    #[command(
+        about = "Summarize a bundle as a diagnosis card: symptom, first cause, timeline, impact, gaps",
+        long_about = "Compose a deterministic, model-free reading of one bundle: the observed symptom, the entity the failure is anchored on, the first cause candidate, the events leading to it, the impact distribution, and the gaps that limit the conclusion.\n\nThe card also reports whether the log is analyzable at all: how many events carry structured fields, an entity key, and a timestamp. A log with none of those cannot support aggregation, and the card says so instead of producing an impressive-looking summary.",
+        after_help = "EXAMPLES:\n  Print the card for a bundle:\n    runsift card .runsift/cases/field-4821\n\n  Machine-readable card for a tool or a model prompt:\n    runsift card .runsift/cases/field-4821 --json\n\n  Anchor on a specific entity:\n    runsift card .runsift/cases/field-4821 --entity order_id=4821\n\nEvery claim carries an evidence ID that `runsift cite` can resolve."
+    )]
+    Card(CardArgs),
 
     #[command(
         about = "Serve read-only evidence and source tools over MCP stdio",
@@ -454,6 +470,110 @@ impl KeepMode {
             Self::Always => "always",
             Self::Failure => "failure",
             Self::Never => "never",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct QueryArgs {
+    /// Evidence bundle created by run or import.
+    pub bundle: PathBuf,
+
+    /// Exact match on a structured field, repeatable. `KEY=` requires the key.
+    #[arg(long = "field", value_name = "KEY=VALUE", help_heading = "FILTER")]
+    pub fields: Vec<String>,
+
+    /// Exact match on an entity key such as order_id, repeatable.
+    #[arg(long = "entity", value_name = "KEY=VALUE", help_heading = "FILTER")]
+    pub entity: Vec<String>,
+
+    /// Minimum severity to include.
+    #[arg(long, value_enum, value_name = "LEVEL", help_heading = "FILTER")]
+    pub min_severity: Option<SeverityLevel>,
+
+    /// Literal text the message must contain.
+    #[arg(long, value_name = "TEXT", help_heading = "FILTER")]
+    pub grep: Option<String>,
+
+    /// Only events observed at or after this RFC 3339 instant.
+    #[arg(long, value_name = "RFC3339", help_heading = "FILTER")]
+    pub since: Option<String>,
+
+    /// Only events observed at or before this RFC 3339 instant.
+    #[arg(long, value_name = "RFC3339", help_heading = "FILTER")]
+    pub until: Option<String>,
+
+    /// Bucket matched events: severity, logger, thread, source, pattern, minute, or field:<key>. Repeatable.
+    #[arg(long = "group-by", value_name = "SPEC", help_heading = "AGGREGATE")]
+    pub group_by: Vec<String>,
+
+    /// List entity keys and their busiest values instead of events.
+    #[arg(long, help_heading = "AGGREGATE")]
+    pub entities: bool,
+
+    /// Maximum events and groups printed.
+    #[arg(
+        long,
+        default_value_t = 50,
+        value_name = "COUNT",
+        help_heading = "OUTPUT"
+    )]
+    pub limit: usize,
+
+    /// Print JSON instead of a text table.
+    #[arg(long, help_heading = "OUTPUT")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CardArgs {
+    /// Evidence bundle created by run or import.
+    pub bundle: PathBuf,
+
+    /// Anchor the card on this entity instead of the detected one, repeatable.
+    #[arg(long = "entity", value_name = "KEY=VALUE", help_heading = "SCOPE")]
+    pub entity: Vec<String>,
+
+    /// Print JSON instead of Markdown.
+    #[arg(long, help_heading = "OUTPUT")]
+    pub json: bool,
+
+    /// Write the Markdown card to this path instead of stdout.
+    #[arg(short, long, value_name = "PATH", help_heading = "OUTPUT")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SeverityLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Critical,
+}
+
+impl SeverityLevel {
+    /// The value spelling used on the command line and in JSON requests.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn severity(self) -> Severity {
+        match self {
+            Self::Trace => Severity::Trace,
+            Self::Debug => Severity::Debug,
+            Self::Info => Severity::Info,
+            Self::Warn => Severity::Warn,
+            Self::Error => Severity::Error,
+            Self::Critical => Severity::Critical,
         }
     }
 }

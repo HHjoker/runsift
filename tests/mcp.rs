@@ -115,6 +115,8 @@ fn handshake_lists_the_read_only_tools() {
             "bundle_context",
             "evidence_cite",
             "evidence_search",
+            "evidence_query",
+            "diagnosis_card",
             "code_read",
             "code_grep"
         ]
@@ -243,4 +245,93 @@ fn unknown_methods_and_failed_tool_calls_report_json_rpc_errors() {
     );
 
     let _ = fs::remove_dir_all(bundle.parent().unwrap());
+}
+
+#[test]
+fn evidence_query_and_diagnosis_card_share_the_bundle_pipeline() {
+    let directory = support::temp_directory("mcp-query");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("service.log");
+    fs::write(
+        &log,
+        "level=info msg=\"order charged\" order_id=4821 status=ok ts=2026-09-01T03:00:00.100Z\n\
+level=warn msg=\"gateway timeout\" order_id=4821 code=504 ts=2026-09-01T03:00:01.100Z\n\
+level=error msg=\"payment declined\" order_id=4821 code=51 ts=2026-09-01T03:00:02.100Z\n",
+    )
+    .unwrap();
+    let output = directory.join("out");
+    let status = Command::new(env!("CARGO_BIN_EXE_runsift"))
+        .args([
+            "import",
+            "--output",
+            output.to_str().unwrap(),
+            log.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let bundle = fs::read_dir(&output)
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+
+    let responses = serve(
+        &bundle,
+        &[
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "evidence_query",
+                    "arguments": { "entity_keys": true }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "evidence_query",
+                    "arguments": { "groups": ["field:code"] }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": "diagnosis_card", "arguments": {} }
+            }),
+        ],
+    );
+
+    let keys: Value = serde_json::from_str(
+        responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(keys["entity_keys"][0]["key"], "order_id");
+    assert_eq!(keys["entity_keys"][0]["distinct_values"], 1);
+
+    // `groups` is not a query field: the bad argument must surface as an error,
+    // not be silently ignored.
+    assert!(
+        responses[1]["result"]["isError"].as_bool().unwrap_or(false)
+            || responses[1].get("error").is_some()
+    );
+
+    let card: Value = serde_json::from_str(
+        responses[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(card["anchor"]["value"], "4821");
+    assert_eq!(card["first_cause"]["message"], "payment declined");
+    assert_eq!(card["verdict"]["level"], "strong");
+
+    let _ = fs::remove_dir_all(directory);
 }

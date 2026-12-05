@@ -152,6 +152,36 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "evidence_query",
+            "description": "Filter, group, or list entity keys over the bundle's structured fields. Use this to ask 'which codes', 'how many objects', or 'what did order 4821 do' instead of reading events one by one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bundle": { "type": "string" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "key=value conditions on event fields; key= means the key exists." },
+                    "entities": { "type": "array", "items": { "type": "string" }, "description": "key=value conditions on entity keys, e.g. order_id=4821." },
+                    "min_severity": { "type": "string", "enum": ["trace", "debug", "info", "warn", "error", "critical"] },
+                    "grep": { "type": "string", "description": "Literal substring of the message." },
+                    "since": { "type": "string", "description": "RFC 3339 lower bound." },
+                    "until": { "type": "string", "description": "RFC 3339 upper bound." },
+                    "group_by": { "type": "array", "items": { "type": "string" }, "description": "severity, logger, thread, source, pattern, minute, or field:<key>." },
+                    "entity_keys": { "type": "boolean", "description": "Return the entity-key summary instead of events." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        },
+        {
+            "name": "diagnosis_card",
+            "description": "Deterministic first pass over the bundle: verdict on whether the log can be analyzed, symptom, anchor object, first cause candidate, timeline, impact, and gaps. Every ID it returns resolves with evidence_cite.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bundle": { "type": "string" },
+                    "entities": { "type": "array", "items": { "type": "string" }, "description": "Optional key=value overrides; without them the card picks the object named by a failing event." }
+                }
+            }
+        },
+        {
             "name": "code_read",
             "description": "Read source lines around a location, for the file:line a stack frame or log line points at.",
             "inputSchema": {
@@ -229,6 +259,45 @@ fn call_tool(params: &Value, default_bundle: Option<&Path>) -> Result<Value> {
                 .clamp(1, 100) as u32;
             let result = inspect::query(&bundle, InspectQuery::Search { text, limit })?;
             Ok(tool_text(&serde_json::to_string_pretty(&result)?))
+        }
+        "evidence_query" => {
+            let bundle = resolve_bundle(&arguments, default_bundle)?;
+            // `bundle` steers the server, it is not a query field; strict
+            // parsing makes a misspelled field an error instead of a no-op.
+            let mut query = arguments.clone();
+            if let Some(object) = query.as_object_mut() {
+                object.remove("bundle");
+            }
+            let request: crate::query::QueryRequest = serde_json::from_value(query)
+                .map_err(|error| anyhow!("invalid query request: {error}"))?;
+            let answer = crate::query::execute(&bundle, &request)?;
+            Ok(tool_text(&serde_json::to_string_pretty(&answer.to_json())?))
+        }
+        "diagnosis_card" => {
+            let bundle = resolve_bundle(&arguments, default_bundle)?;
+            let entities: Vec<(String, String)> = arguments
+                .get("entities")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|item| {
+                            item.split_once('=')
+                                .map(|(key, value)| {
+                                    (key.trim().to_owned(), value.trim().to_owned())
+                                })
+                                .ok_or_else(|| anyhow!("`{item}` is not KEY=VALUE"))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let evidence = EvidenceBundle::load(&bundle)?;
+            let card = crate::card::build(&evidence, &entities);
+            Ok(tool_text(&serde_json::to_string_pretty(
+                &serde_json::to_value(&card)?,
+            )?))
         }
         "code_read" => {
             let path = string_argument(&arguments, "path")?;

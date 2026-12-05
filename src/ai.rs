@@ -21,7 +21,9 @@ use crate::model::{
 use crate::redact;
 
 pub const CONTEXT_PROTOCOL: &str = "runsift.diagnostic-context";
-pub const CONTEXT_PROTOCOL_VERSION: u32 = 2;
+pub const CONTEXT_PROTOCOL_VERSION: u32 = 3;
+/// Contexts written before the `diagnosis` section existed stay readable.
+const MIN_CONTEXT_PROTOCOL_VERSION: u32 = 2;
 pub const ANALYSIS_PROTOCOL: &str = "runsift.analysis";
 pub const ANALYSIS_PROTOCOL_VERSION: u32 = 1;
 const MIN_TOKEN_BUDGET: usize = 600;
@@ -54,6 +56,10 @@ pub struct DiagnosticContext {
     pub source: ContextSource,
     pub budget: ContextBudget,
     pub subject: ContextSubject,
+    /// The `runsift card` view: what the bundle says about the failure before a
+    /// model reads a single raw event. Additive as of protocol 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<serde_json::Value>,
     pub facts: Vec<ContextFact>,
     pub hypotheses: Vec<ContextHypothesis>,
     pub missing_information: Vec<MissingInformation>,
@@ -286,10 +292,12 @@ fn resolve_context(
     }
 
     let context: DiagnosticContext = read_json(&path)?;
-    if context.protocol != CONTEXT_PROTOCOL || context.protocol_version != CONTEXT_PROTOCOL_VERSION
+    if context.protocol != CONTEXT_PROTOCOL
+        || !(MIN_CONTEXT_PROTOCOL_VERSION..=CONTEXT_PROTOCOL_VERSION)
+            .contains(&context.protocol_version)
     {
         bail!(
-            "{} uses protocol {} v{}, expected {} v{}; pass --rebuild-context to regenerate it",
+            "{} uses protocol {} v{}, expected {} v{}+; pass --rebuild-context to regenerate it",
             path.display(),
             context.protocol,
             context.protocol_version,
@@ -477,6 +485,7 @@ fn empty_context(
             git_branch: git.and_then(|value| value.branch.clone()),
             git_dirty: git.map(|value| value.dirty),
         },
+        diagnosis: Some(crate::card::build(bundle, &[]).summary()),
         facts: Vec::new(),
         hypotheses: Vec::new(),
         missing_information,
@@ -734,7 +743,7 @@ fn candidate(
     }
 }
 
-fn base_missing_information(bundle: &EvidenceBundle) -> Vec<MissingInformation> {
+pub fn base_missing_information(bundle: &EvidenceBundle) -> Vec<MissingInformation> {
     let mut items = Vec::new();
     if bundle.manifest.capture_mode == CaptureMode::Import {
         items.push(missing(

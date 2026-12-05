@@ -168,11 +168,13 @@ fn builds_budgeted_context_with_facts_and_explicit_gaps() {
             .contains(&"evt_bad_length".to_owned())
     );
     assert_eq!(context.evidence[0].evidence_id, "run_demo");
-    assert!(
-        !serde_json::to_string(&context)
-            .unwrap()
-            .contains("supersecret")
-    );
+    let serialized = serde_json::to_string(&context).unwrap();
+    assert!(!serialized.contains("supersecret"), "{serialized}");
+    // The context opens with the card's conclusion, not just raw events.
+    let diagnosis = context.diagnosis.as_ref().expect("diagnosis section");
+    assert_eq!(diagnosis["first_cause"]["event_id"], "evt_bad_length");
+    assert!(diagnosis["verdict"].is_string());
+    assert!(diagnosis["gaps"].is_array());
 
     let _ = fs::remove_dir_all(directory);
 }

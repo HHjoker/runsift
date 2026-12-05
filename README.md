@@ -18,8 +18,9 @@ and downstream AI concise, verifiable evidence of what happened.
 > [!IMPORTANT]
 > RunSift is at an early stage. Evidence schemas and command-line options may
 > change before `1.0`. The Rust library API is also experimental. RunSift
-> `0.7` writes evidence schema version `5` and diagnostic-context protocol
-> version `2`. Bundles with schema version `2`, `3`, and `4` remain readable.
+> `0.8` writes evidence schema version `5` and diagnostic-context protocol
+> version `3`. Bundles with schema version `2`, `3`, and `4` remain readable,
+> and contexts written with protocol version `2` are still accepted.
 
 ## Why RunSift?
 
@@ -129,6 +130,24 @@ bundle bounded and lets an agent query it instead of pasting it into a prompt:
 | Explicit gaps | Truncation is reported through `missing_information`, never silently absorbed |
 | MCP server | `runsift mcp` serves read-only tools over MCP stdio; nothing is executed, written, or sent to a model |
 | Code binding | Stack frames carry `file:line`, and the `code_read` / `code_grep` tools turn that into the actual source |
+
+A bundle that holds bytes is not yet an answer. The next layer extracts structure
+and turns it into a conclusion a person or an agent can check:
+
+| Capability | Current behavior |
+|---|---|
+| Structured extraction | `key=value` pairs in text logs and JSON objects both become typed `Event.fields` |
+| Timestamps from fields | A `ts=` / `timestamp=` field orders events even when the line does not start with a time |
+| Object tracing | `query --entity order_id=4821` returns one object's ordered timeline |
+| Aggregation | `query --group-by field:code` turns twenty thousand lines into counts per value |
+| Entity inventory | `query --entities` reports which keys identify an object and how many distinct values each key has |
+| Diagnosis card | `card` prints the symptom, the anchor object, the first cause, the signals before it, the timeline, the impact, and the gaps |
+| Coverage verdict | The card says `strong`, `partial`, or `weak` with reasons, so a reader knows whether to trust the rest |
+| Explicit absence | A selected object with no failure events yields a `null` first cause plus an `object_has_no_failures` gap instead of borrowing another object's failure |
+| Card in context | `ai/context.json` carries the card under `diagnosis`, so a model reads the conclusion before the raw events |
+
+The criteria behind these sections, and what still counts as a gap, are documented
+in [log analysis design](docs/log-analysis-design.zh-CN.md).
 
 ## Quick start
 
@@ -286,6 +305,42 @@ RunSift records core metadata but does not copy a potentially large core file
 or execute a debugger. The supplied GDB/LLDB text report is redacted and copied
 into the bundle.
 
+### Ask a bundle questions
+
+Once a bundle exists, query it without loading the whole log:
+
+```bash
+# Which keys identify an object in this log, and how many values each has?
+runsift query .runsift/runs/<run_id> --entities
+
+# One object's timeline, in time order.
+runsift query .runsift/runs/<run_id> --entity order_id=4821
+
+# Errors only, grouped by the `code` field.
+runsift query .runsift/cases/<case_id> --min-severity error --group-by field:code
+
+# Machine-readable form for a script or an agent.
+runsift query .runsift/runs/<run_id> --entity order_id=4821 --json
+```
+
+`--json` emits `runsift.event-query` v1. Matching events include their evidence
+IDs, so any returned line can be resolved with `runsift cite`.
+
+### Read the diagnosis card
+
+```bash
+runsift card .runsift/runs/<run_id>
+runsift card .runsift/runs/<run_id> --output diagnosis.md   # also write Markdown
+runsift card .runsift/runs/<run_id> --entity order_id=4821  # start from a chosen object
+```
+
+The card is built without a model and without executing anything. It states how
+much of the log is structured enough to analyze, names the object the failure
+falls on, picks the earliest failing event as a candidate cause (and says how
+many failures preceded it), lists warnings within thirty seconds before it,
+replays that object's timeline, summarizes the impact, and lists what the
+evidence cannot answer. Every ID in the card resolves through `runsift cite`.
+
 ### Build AI-ready context locally
 
 After `run` or `import` creates a bundle, select its highest-signal evidence
@@ -306,9 +361,11 @@ check that it was not edited. For a machine-readable tool interface:
 runsift context .runsift/runs/<run_id> --stdout
 ```
 
-The context contains observed facts, an intentionally empty hypothesis list,
-known evidence gaps, selected evidence, and the exact response schema. See the
-[diagnostic context protocol](docs/diagnostic-context-v2.md).
+The context contains the diagnosis section described by `runsift card`, observed
+facts, an intentionally empty hypothesis list, known evidence gaps, selected
+evidence, and the exact response schema. The diagnosis is added before the raw
+evidence, so even a small budget carries the conclusion. See the
+[diagnostic context protocol](docs/diagnostic-context-v3.md).
 
 ### Analyze through an explicit adapter
 
@@ -691,6 +748,12 @@ require replacing spdlog or modifying C++ business logic.
   `file:line`.
 - Windows builds, but CI and the integration tests currently assume a POSIX
   shell.
+- `card` verdicts and the first-cause candidate are heuristic. Thresholds are
+  experience-based, not calibrated against a labeled corpus yet.
+- Entity keys come from parsed `key=value` pairs or structured JSON. A pure free
+  text log yields no anchor and a `weak` verdict rather than a guessed one.
+- There is no baseline comparison yet, so "this is new" versus "this is normal"
+  still needs a person; `compare <before> <after>` is the next planned step.
 - RunSift validates evidence IDs and response shape, but cannot prove that a
   model's interpretation is logically correct.
 - RunSift never modifies source code.
@@ -744,13 +807,16 @@ require replacing spdlog or modifying C++ business logic.
 - [ ] Explicit incident anchors and time windows
 - [ ] Rotation-family inference without timestamps
 
-### Phase five: bounded capture and agent tools — current
+### Phase five: bounded capture, structured queries, and agent tools — current
 
 - [x] `--max-events` and `--max-log-bytes` with explicit `omitted_events` / `truncated_sources`
 - [x] `--log-format json-lines` as the second structured source
 - [x] `RecordSource` split from capture so a new format does not touch the collection loop
-- [x] Read-only MCP stdio server: `bundle_overview`, `bundle_context`, `evidence_cite`, `evidence_search`, `code_read`, `code_grep`
+- [x] Read-only MCP stdio server: `bundle_overview`, `bundle_context`, `evidence_cite`, `evidence_search`, `evidence_query`, `diagnosis_card`, `code_read`, `code_grep`
 - [x] Code binding from stack-frame `file:line` to source
+- [x] `key=value` extraction, `query` (filter, group, entity inventory), and the `card` conclusion view
+- [x] Coverage verdict and explicit gaps that say why a log cannot be analyzed
+- [x] Diagnosis section inside the diagnostic context (protocol 3)
 - [ ] Baseline diff against prior successful runs
 - [ ] `failure_chain` product with stall and gap detection
 - [ ] `runsift compare <before> <after>` verification loop
@@ -836,6 +902,14 @@ model:
 
 ```bash
 runsift context /tmp/runsift-phase2/runs/<run_id> --token-budget 8000
+```
+
+The same bundle answers questions and prints a conclusion:
+
+```bash
+runsift query /tmp/runsift-phase2/runs/<run_id> --entities
+runsift query /tmp/runsift-phase2/runs/<run_id> --min-severity error --group-by field:code
+runsift card /tmp/runsift-phase2/runs/<run_id>
 ```
 
 ## Contributing

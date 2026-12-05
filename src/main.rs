@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use runsift::cli::{Cli, Command};
-use runsift::{ai, capture, cite, importer, inspect, mcp};
+use runsift::{ai, capture, card, cite, importer, inspect, mcp, query};
 
 fn main() {
     match try_main() {
@@ -30,5 +30,7 @@ fn try_main() -> Result<i32> {
         Command::Analyze(args) => ai::analyze_command(args),
         Command::Cite(args) => cite::command(args),
         Command::Mcp(args) => mcp::run(args),
+        Command::Query(args) => query::run(args),
+        Command::Card(args) => card::run(args),
     }
 }

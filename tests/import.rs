@@ -139,7 +139,8 @@ SUMMARY: AddressSanitizer: heap-use-after-free
         String::from_utf8_lossy(&context_output.stderr)
     );
     let context = read_json(&bundle.join("ai/context.json"));
-    assert_eq!(context["protocol_version"], 2);
+    assert_eq!(context["protocol_version"], 3);
+    assert!(context["diagnosis"]["verdict"].is_string());
     assert_eq!(context["source"]["capture_mode"], "import");
     assert_eq!(context["source"]["correlation_id"], "field_4821");
     assert!(context["source"]["run_id"].is_null());

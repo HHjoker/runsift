@@ -10,6 +10,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::cli::LogFormat;
+use crate::fields;
 use crate::model::{
     CorrelationContext, Event, EvidenceRef, Severity, SourceSegment, SourceSummary,
 };
@@ -506,7 +507,29 @@ fn parse_event_bytes(
                     json_fields(&record.text).unwrap_or_else(|| default_fields(&record.text))
                 }
             };
-            let message = redact::text(&fields.message, options.redact_enabled);
+            // Structured logs often write the time as a field instead of a line
+            // prefix, e.g. `ts=2026-09-01T03:03:44.650Z`.
+            let timestamp = fields
+                .timestamp
+                .or_else(|| timestamp_from_fields(&fields.fields));
+            let message = redact::text(
+                &display_message(&fields.message, &fields.fields),
+                options.redact_enabled,
+            );
+            // Field values are queryable, so a secret hidden in one is as
+            // exposed as a secret in the message text.
+            let structured: BTreeMap<String, String> = fields
+                .fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = if options.redact_enabled && redact::is_secret_key(&key) {
+                        "<redacted>".to_owned()
+                    } else {
+                        redact::text(&value, options.redact_enabled)
+                    };
+                    (key, value)
+                })
+                .collect();
             let absolute_start = base_offset + record.start as u64;
             let absolute_end = base_offset + record.end as u64;
             let event_id = stable_id(
@@ -522,13 +545,13 @@ fn parse_event_bytes(
                 seq: 0,
                 context: options.context.clone(),
                 observed_at: options.observed_at,
-                timestamp: fields.timestamp,
+                timestamp,
                 severity: fields.severity,
                 source: source_path.display().to_string(),
                 thread_id: fields.thread_id,
                 logger: fields.logger,
                 message,
-                fields: fields.fields,
+                fields: structured,
                 evidence: EvidenceRef {
                     artifact: artifact.to_owned(),
                     source_path: source_path.to_owned(),
@@ -572,8 +595,8 @@ fn profile_fields(profile: &LogProfile, raw_message: &str) -> Option<EventFields
         logger: captures
             .name("logger")
             .map(|value| value.as_str().to_owned()),
+        fields: fields::extract(&message),
         message,
-        fields: BTreeMap::new(),
     })
 }
 
@@ -586,8 +609,8 @@ fn default_fields(raw_message: &str) -> EventFields {
             .and_then(|captures| captures.name("value"))
             .map(|value| value.as_str().to_owned()),
         logger: None,
+        fields: fields::extract(raw_message),
         message: raw_message.to_owned(),
-        fields: BTreeMap::new(),
     }
 }
 
@@ -894,6 +917,70 @@ fn extract_timestamp(message: &str) -> Option<DateTime<Utc>> {
     // Logs that print local time without an offset are common; reading them as
     // UTC keeps ordering intact even though the absolute label is approximate.
     parse_text_timestamp(&value)
+}
+
+/// Text logs usually prefix the time, but structured text often writes it as a
+/// field (`ts=...`, `time=...`, `created_at=...`). Without it every event falls
+/// back to the wall clock and ordering becomes collection order.
+fn timestamp_from_fields(fields: &BTreeMap<String, String>) -> Option<DateTime<Utc>> {
+    let mut best: Option<DateTime<Utc>> = None;
+    for (key, value) in fields {
+        let lower = key.to_ascii_lowercase();
+        let wanted = TIMESTAMP_KEYS.contains(&lower.as_str())
+            || lower.ends_with("_at")
+            || lower.ends_with("_time")
+            || lower.ends_with("_ts");
+        if !wanted {
+            continue;
+        }
+        let Some(parsed) = parse_any_timestamp(value) else {
+            continue;
+        };
+        match best {
+            Some(current) if current <= parsed => {}
+            _ => best = Some(parsed),
+        }
+    }
+    best
+}
+
+/// The time value of a structured line, by any of the encodings logs use.
+fn parse_any_timestamp(text: &str) -> Option<DateTime<Utc>> {
+    let text = text.trim().trim_matches('"');
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(parsed) = parse_text_timestamp(text) {
+        return Some(parsed);
+    }
+    // Epoch seconds, milliseconds, microseconds, nanoseconds.
+    if text.len() >= 9 && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        let raw: i64 = text.parse().ok()?;
+        let (seconds, nanos) = if raw >= 1_000_000_000_000_000_000 {
+            (raw / 1_000_000_000, (raw % 1_000_000_000) as u32)
+        } else if raw >= 1_000_000_000_000_000 {
+            (raw / 1_000_000, ((raw % 1_000_000) * 1_000) as u32)
+        } else if raw >= 100_000_000_000 {
+            (raw / 1_000, ((raw % 1_000) * 1_000_000) as u32)
+        } else {
+            (raw, 0)
+        };
+        return DateTime::from_timestamp(seconds, nanos);
+    }
+    None
+}
+
+/// Structured text logs repeat the prefix on every line; the `msg` field is the
+/// part written for a human. The raw line stays reachable through `cite`.
+fn display_message(raw: &str, fields: &BTreeMap<String, String>) -> String {
+    for key in ["msg", "message", "event", "text", "log"] {
+        if let Some(value) = fields.get(key)
+            && !value.trim().is_empty()
+        {
+            return value.clone();
+        }
+    }
+    raw.to_owned()
 }
 
 fn extract_severity(message: &str) -> Severity {

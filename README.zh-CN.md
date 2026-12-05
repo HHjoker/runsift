@@ -14,8 +14,9 @@ RunSift 是一个本地优先、模型无关的工程诊断上下文工具。它
 
 > [!IMPORTANT]
 > 项目目前处于早期开发阶段，证据格式和命令行参数在 `1.0` 之前可能调整。
-> Rust library API 目前也不保证稳定。RunSift `0.7` 生成的证据格式版本为 `5`，
-> 诊断上下文协议版本为 `2`，并继续读取 schema v2/v3/v4 证据包。
+> Rust library API 目前也不保证稳定。RunSift `0.8` 生成的证据格式版本为 `5`，
+> 诊断上下文协议版本为 `3`，并继续读取 schema v2/v3/v4 证据包；协议 v2 的旧上下文
+> 也能被读取。
 
 ## 为什么需要 RunSift
 
@@ -125,6 +126,23 @@ CTest / 可执行程序
 | 显式缺口 | 截断会进入 `missing_information`，不会被静默吞掉 |
 | MCP 服务 | `runsift mcp` 通过 MCP stdio 提供只读工具；不执行命令、不写文件、不调用模型 |
 | 代码绑定 | 栈帧带 `file:line`，`code_read` / `code_grep` 工具把它变成真实源码 |
+
+只有字节的诊断包还不是答案。再往上一层负责抽取结构，把「堆着的行」变成人可以复核的
+结论：
+
+| 能力 | 当前行为 |
+|---|---|
+| 字段抽取 | 文本日志里的 `key=value` 与 JSON 对象的键都变成类型化的 `Event.fields` |
+| 字段时间 | 行首没有时间时，`ts=` / `timestamp=` 字段仍可用于排序 |
+| 追踪单个对象 | `query --entity order_id=4821` 返回该对象的完整时间线 |
+| 聚合 | `query --group-by field:code` 把两万行变成按错误码的计数 |
+| 实体清单 | `query --entities` 列出哪些键能标识对象、每个键有多少个不同取值 |
+| 诊断卡片 | `card` 输出症状、锚点对象、首因、首因前的信号、时间线、影响面与缺口 |
+| 覆盖度裁决 | 卡片用 `strong` / `partial` / `weak` 加理由说明这份日志是否值得信任 |
+| 显式「没有」 | 指定对象没有任何失败事件时，首因返回 `null` 并给 `object_has_no_failures`，不借用别的对象的失败 |
+| 结论进上下文 | `ai/context.json` 的 `diagnosis` 段先给结论，再给原始事件 |
+
+这些段落的判据、阈值与已知缺口见[日志有效性判据与诊断卡片设计](docs/log-analysis-design.zh-CN.md)。
 
 ## 快速开始
 
@@ -318,6 +336,40 @@ runsift run \
 RunSift 只记录 core 元数据，不复制可能非常大的 core 文件，也不会主动执行调试器。
 传入的 GDB/LLDB 文本报告会经过脱敏后复制到诊断包中。
 
+### 向诊断包提问
+
+诊断包建好之后，不必把整份日志读进上下文：
+
+```bash
+# 这份日志里有哪些键能标识对象，各有多少取值？
+runsift query .runsift/runs/<run_id> --entities
+
+# 单个对象的时间线，按时间排序。
+runsift query .runsift/runs/<run_id> --entity order_id=4821
+
+# 只看错误，按 code 字段聚合。
+runsift query .runsift/cases/<case_id> --min-severity error --group-by field:code
+
+# 给脚本或 Agent 的机器可读形式。
+runsift query .runsift/runs/<run_id> --entity order_id=4821 --json
+```
+
+`--json` 输出 `runsift.event-query` v1，命中的事件都带证据 ID，可用
+`runsift cite` 还原到原始字节。
+
+### 阅读诊断卡片
+
+```bash
+runsift card .runsift/runs/<run_id>
+runsift card .runsift/runs/<run_id> --output diagnosis.md   # 同时写一份 Markdown
+runsift card .runsift/runs/<run_id> --entity order_id=4821  # 从指定对象开始
+```
+
+卡片不调用模型、不执行任何命令。它先说明这份日志有多少结构可供分析，再指出失败落在
+哪个对象上，取最早失败的证据作为候选首因（并说明它前面还有多少条失败），列出首因前
+30 秒内的告警，重放该对象的时间线，汇总影响面，最后列出证据无法回答的问题。卡片里
+每个 ID 都能用 `runsift cite` 还原。
+
 ### 在本地生成 AI 上下文
 
 `run` 或 `import` 创建证据包后，可以按近似 Token 预算选择其中信号最高的证据：
@@ -337,8 +389,9 @@ runsift context .runsift/runs/<run_id> --token-budget 8000
 runsift context .runsift/runs/<run_id> --stdout
 ```
 
-上下文包含已观察事实、刻意保持为空的推断列表、已知证据缺口、选中的证据和精确的
-响应格式。详见[诊断上下文协议](docs/diagnostic-context-v2.md)。
+上下文先给出 `runsift card` 那份 `diagnosis` 结论，然后是已观察事实、刻意保持为空
+的推断列表、已知证据缺口、选中的证据和精确的响应格式。结论排在最前，预算很小时也能
+带上。详见[诊断上下文协议](docs/diagnostic-context-v3.md)。
 
 ### 通过显式适配器进行分析
 
@@ -680,6 +733,11 @@ spdlog。
   `file:line` 的栈帧才可信；
 - Windows 可以构建，但 CI 与集成测试假设 POSIX shell；第一个完整版本的目标平台是
   Linux 与 macOS；
+- `card` 的裁决与候选首因是启发式的：阈值来自经验，尚未用标注语料校准；
+- 实体键来自解析出的 `key=value` 或结构化 JSON；纯自由文本日志会得到 `weak` 裁决和
+  没有锚点，而不是一个猜出来的对象；
+- 目前没有基线对比，「这是新问题」还是「老毛病」仍需人来判断，`compare <before>
+  <after>` 是下一步计划；
 - RunSift 能校验证据 ID 和响应格式，但不能证明模型解释在逻辑上一定正确；
 - RunSift 不会修改源码；
 - 采集和聚合仍在内存完成，只是有了硬上限。
@@ -731,13 +789,16 @@ spdlog。
 - [ ] 显式问题锚点和时间窗口
 - [ ] 无时间戳轮转文件族推断
 
-### 阶段五：有界采集与 Agent 工具（当前）
+### 阶段五：有界采集、结构化查询与 Agent 工具（当前）
 
 - [x] `--max-events` 与 `--max-log-bytes`，并显式记录 `omitted_events` / `truncated_sources`
 - [x] `--log-format json-lines` 作为第二种结构化来源
-- [x] `RecordSource` 与采集循环解耦：接新格不改采集代码
-- [x] 只读 MCP stdio 服务：`bundle_overview`、`bundle_context`、`evidence_cite`、`evidence_search`、`code_read`、`code_grep`
+- [x] `RecordSource` 与采集循环解耦：接新格式不改采集代码
+- [x] 只读 MCP stdio 服务：`bundle_overview`、`bundle_context`、`evidence_cite`、`evidence_search`、`evidence_query`、`diagnosis_card`、`code_read`、`code_grep`
 - [x] 从栈帧 `file:line` 绑定到源码
+- [x] `key=value` 抽取、`query`（过滤、分组、实体清单）与 `card` 结论视图
+- [x] 覆盖度裁决，以及解释「为什么这份日志没法分析」的显式缺口
+- [x] 诊断上下文里加入 `diagnosis` 段（协议 3）
 - [ ] 以历史成功运行为基线的 diff
 - [ ] `failure_chain` 产物，含停滞与空洞检测
 - [ ] `runsift compare <before> <after>` 验证闭环
@@ -821,6 +882,14 @@ touch /tmp/runsift-phase2/application.log
 
 ```bash
 runsift context /tmp/runsift-phase2/runs/<run_id> --token-budget 8000
+```
+
+同一个诊断包可以直接提问并输出结论：
+
+```bash
+runsift query /tmp/runsift-phase2/runs/<run_id> --entities
+runsift query /tmp/runsift-phase2/runs/<run_id> --min-severity error --group-by field:code
+runsift card /tmp/runsift-phase2/runs/<run_id>
 ```
 
 ## 参与贡献
