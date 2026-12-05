@@ -31,7 +31,7 @@ fn top_level_help_explains_purpose_output_and_first_command() {
     assert!(help.contains(".runsift/runs/<run_id>/"));
     assert!(help.contains("summary.md"));
     assert!(help.contains("runsift context .runsift/cases/field-4821"));
-    assert!(help.contains("Only the explicit `analyze` command"));
+    assert!(help.contains("Only the explicit `analyze` and `investigate` commands"));
 }
 
 #[test]
@@ -447,5 +447,175 @@ fn json_lines_output_is_parsed_into_structured_events() {
     assert_eq!(first["message"], "record length 18 is invalid");
     assert_eq!(first["timestamp"], "2026-08-02T10:00:00.100Z");
 
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn live_capture_redacts_secret_fields() {
+    let directory = support::temp_directory("redact-live");
+    fs::create_dir_all(&directory).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_runsift"))
+        .args([
+            "run",
+            "--output",
+            directory.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "printf '%s\\n' 'level=error msg=login password=hunter2 token=tok_live order_id=1'",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let mut found = false;
+    for entry in fs::read_dir(&directory).unwrap().flatten() {
+        let events = entry.path().join("events.jsonl");
+        if !events.exists() {
+            continue;
+        }
+        found = true;
+        let content = fs::read_to_string(&events).unwrap();
+        assert!(!content.contains("hunter2"), "{content}");
+        assert!(!content.contains("tok_live"), "{content}");
+        // The message itself is the raw line, so the same rule must apply there.
+        let event: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        assert!(!event["message"].as_str().unwrap().contains("hunter2"));
+    }
+    assert!(found, "no bundle was written");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_cap_below_one_record_collects_nothing_instead_of_a_fragment() {
+    let directory = support::temp_directory("cap-fragment");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("long.log");
+    fs::write(&log, format!("{}\n", "x".repeat(2_000))).unwrap();
+    let output = runsift(&[
+        "import",
+        "--output",
+        directory.to_str().unwrap(),
+        "--max-log-bytes",
+        "100",
+        log.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+
+    let bundle = fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join("manifest.json").exists())
+        .expect("bundle");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["event_count"], 0);
+    let events = fs::read_to_string(bundle.join("events.jsonl")).unwrap();
+    assert!(events.trim().is_empty(), "{events}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn structured_timestamps_survive_the_encodings_logs_use() {
+    let directory = support::temp_directory("timestamp-encodings");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("app.log");
+    fs::write(
+        &log,
+        "ts=20260901123456 msg=basic\n\
+         ts='2026-09-01T03:03:44Z' msg=quoted\n\
+         ts=1699999999.123 msg=fractional\n",
+    )
+    .unwrap();
+    let output = runsift(&[
+        "import",
+        "--output",
+        directory.to_str().unwrap(),
+        log.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+
+    let bundle = fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join("events.jsonl").exists())
+        .expect("bundle");
+    let events = fs::read_to_string(bundle.join("events.jsonl")).unwrap();
+    let timestamps: Vec<String> = events
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["timestamp"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_default()
+        })
+        .collect();
+    // Events are sorted by timestamp, so assert on the set, not the order.
+    assert!(
+        timestamps
+            .iter()
+            .any(|value| value.starts_with("2026-09-01T12:34:56")),
+        "{timestamps:?}"
+    );
+    assert!(
+        timestamps
+            .iter()
+            .any(|value| value.starts_with("2026-09-01T03:03:44")),
+        "{timestamps:?}"
+    );
+    assert!(
+        timestamps
+            .iter()
+            .any(|value| value.starts_with("2023-11-14T")),
+        "{timestamps:?}"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn nested_json_secrets_do_not_reach_the_bundle() {
+    let directory = support::temp_directory("json-secrets");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("app.jsonl");
+    fs::write(
+        &log,
+        r#"{"ts":"2026-09-01T03:00:00Z","level":"error","msg":"login failed","password":"hunter2","auth":{"api_key":"NESTEDSECRET"},"headers":{"cookie":"sess=TOPSECRET"}}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let output = runsift(&[
+        "import",
+        "--output",
+        directory.to_str().unwrap(),
+        "--log-format",
+        "json-lines",
+        log.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+
+    let bundle = fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join("events.jsonl").exists())
+        .expect("bundle");
+    for artifact in ["events.jsonl", "logs/000-app.jsonl", "patterns.json"] {
+        let path = bundle.join(artifact);
+        if !path.exists() {
+            continue;
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        for secret in ["hunter2", "NESTEDSECRET", "TOPSECRET"] {
+            assert!(
+                !content.contains(secret),
+                "{secret} leaked in {artifact}: {content}"
+            );
+        }
+    }
     let _ = fs::remove_dir_all(directory);
 }

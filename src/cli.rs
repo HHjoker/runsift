@@ -11,7 +11,7 @@ use crate::model::Severity;
     version,
     arg_required_else_help = true,
     about = "Turn live runs or historical logs into traceable diagnostic context",
-    long_about = "RunSift captures a program or test run, or imports complete historical logs when a problem cannot be reproduced. It extracts high-signal events into a compact local evidence bundle for developers, CI tools, and AI analysis.\n\n`run`, `import`, `inspect`, `context`, `cite`, and `mcp` stay local. Only the explicit `analyze` command invokes the model adapter you select. RunSift validates that model findings cite evidence from the generated context and never modifies source code or imported logs.",
+    long_about = "RunSift captures a program or test run, or imports complete historical logs when a problem cannot be reproduced. It extracts high-signal events into a compact local evidence bundle for developers, CI tools, and AI analysis.\n\n`run`, `import`, `inspect`, `context`, `query`, `card`, `cite`, and `mcp` stay local. Only the explicit `analyze` and `investigate` commands invoke a model or an adapter process. RunSift validates that model findings cite evidence from the generated context and never modifies source code or imported logs.",
     after_help = "QUICK START:\n  runsift run -- ./build/unit_tests\n  runsift import --case-id field-4821 /var/log/app.log\n  runsift context .runsift/cases/field-4821 --token-budget 8000\n  runsift cite .runsift/cases/field-4821 evt_1a2b3c4d\n  runsift mcp --bundle .runsift/runs/run_20260802_1234\n\nOUTPUT:\n  `run` creates .runsift/runs/<run_id>/ for a live command.\n  `import` creates .runsift/cases/<case_id>/ for historical evidence.\n  Both contain summary.md plus traceable JSON evidence.\n  `context` stays local; `analyze` explicitly invokes a selected model adapter.\n  `cite` prints the exact bytes behind one evidence ID.\n  `mcp` serves read-only evidence and source tools over MCP stdio.\n\nRun `runsift help <COMMAND>` for options and examples."
 )]
 pub struct Cli {
@@ -78,7 +78,7 @@ pub enum Command {
 
     #[command(
         about = "Serve read-only evidence and source tools over MCP stdio",
-        long_about = "Run a Model Context Protocol server on stdin/stdout so an agent can query an evidence bundle and read the source files the failure points at.\n\nEvery tool is read-only: nothing is executed, no model is called, and no file is written. Exposed tools: bundle_overview, bundle_context, evidence_cite, evidence_search, code_read, code_grep.",
+        long_about = "Run a Model Context Protocol server on stdin/stdout so an agent can query an evidence bundle and read the source files the failure points at.\n\nEvery tool is read-only: nothing is executed, no model is called, and no file is written. Exposed tools: bundle_overview, bundle_context, evidence_cite, evidence_search, evidence_query, diagnosis_card, code_read, code_grep.",
         after_help = "EXAMPLES:\n  Serve one bundle to an MCP client:\n    runsift mcp --bundle .runsift/runs/run_20260802_1234\n\n  Let each tool call name its own bundle:\n    runsift mcp"
     )]
     Mcp(McpArgs),
@@ -495,11 +495,11 @@ pub struct QueryArgs {
     #[arg(long, value_name = "TEXT", help_heading = "FILTER")]
     pub grep: Option<String>,
 
-    /// Only events observed at or after this RFC 3339 instant.
+    /// Only events timestamped (or, without a timestamp, observed) at or after this RFC 3339 instant.
     #[arg(long, value_name = "RFC3339", help_heading = "FILTER")]
     pub since: Option<String>,
 
-    /// Only events observed at or before this RFC 3339 instant.
+    /// Only events timestamped (or, without a timestamp, observed) at or before this RFC 3339 instant.
     #[arg(long, value_name = "RFC3339", help_heading = "FILTER")]
     pub until: Option<String>,
 
@@ -507,11 +507,11 @@ pub struct QueryArgs {
     #[arg(long = "group-by", value_name = "SPEC", help_heading = "AGGREGATE")]
     pub group_by: Vec<String>,
 
-    /// List entity keys and their busiest values instead of events.
+    /// List entity keys and their busiest values instead of events; filters still apply.
     #[arg(long, help_heading = "AGGREGATE")]
     pub entities: bool,
 
-    /// Maximum events and groups printed.
+    /// Maximum events, groups, and entity values printed (1-100).
     #[arg(
         long,
         default_value_t = 50,
@@ -538,8 +538,14 @@ pub struct CardArgs {
     #[arg(long, help_heading = "OUTPUT")]
     pub json: bool,
 
-    /// Write the Markdown card to this path instead of stdout.
-    #[arg(short, long, value_name = "PATH", help_heading = "OUTPUT")]
+    /// Write the Markdown card to this path instead of stdout; conflicts with --json.
+    #[arg(
+        short,
+        long,
+        value_name = "PATH",
+        conflicts_with = "json",
+        help_heading = "OUTPUT"
+    )]
     pub output: Option<PathBuf>,
 }
 

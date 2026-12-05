@@ -297,11 +297,11 @@ fn resolve_context(
             .contains(&context.protocol_version)
     {
         bail!(
-            "{} uses protocol {} v{}, expected {} v{}+; pass --rebuild-context to regenerate it",
+            "{} uses protocol {} v{}, but this version reads v{} through v{}; pass --rebuild-context to regenerate it",
             path.display(),
             context.protocol,
             context.protocol_version,
-            CONTEXT_PROTOCOL,
+            MIN_CONTEXT_PROTOCOL_VERSION,
             CONTEXT_PROTOCOL_VERSION
         );
     }
@@ -361,8 +361,9 @@ impl EvidenceBundle {
             );
         }
         let mut events: Vec<Event> = read_jsonl(&directory.join("events.jsonl"))?;
-        if manifest.schema_version < EVIDENCE_SCHEMA_VERSION {
+        if manifest.schema_version < 4 {
             // Schemas 2 and 3 record no `seq`; their file order is the collection order.
+            // Schema 4 and later wrote real sequence numbers, so never overwrite them.
             for (index, event) in events.iter_mut().enumerate() {
                 event.seq = index as u64;
             }
@@ -387,12 +388,24 @@ pub fn build_context(bundle: &EvidenceBundle, token_budget: usize) -> Result<Dia
     if token_budget < MIN_TOKEN_BUDGET {
         bail!("token budget must be at least {MIN_TOKEN_BUDGET}");
     }
-    let candidates = candidates(bundle);
+    let diagnosis = crate::card::build(bundle, &[]).summary();
+    let diagnosis_ids = diagnosis_evidence_ids(&diagnosis);
+    let mut candidates = candidates(bundle);
+    // The diagnosis cites events. A citation the model cannot resolve is a
+    // broken contract (and `analyze` would reject it), so those candidates are
+    // ordered first, ahead of evidence that only scores higher.
+    if !diagnosis_ids.is_empty() {
+        let (mut cited, rest): (Vec<Candidate>, Vec<Candidate>) = candidates
+            .into_iter()
+            .partition(|candidate| diagnosis_ids.contains(&candidate.evidence.evidence_id));
+        cited.extend(rest);
+        candidates = cited;
+    }
     let candidate_count = candidates.len();
     let mut selected = Vec::new();
     let mut facts = Vec::new();
     let missing = base_missing_information(bundle);
-    let mut context = empty_context(bundle, token_budget, candidate_count, missing);
+    let mut context = empty_context(bundle, token_budget, candidate_count, missing, diagnosis);
     finish_context(&mut context, candidate_count)?;
     let base_tokens = context.budget.estimated_tokens;
     if base_tokens >= token_budget {
@@ -423,6 +436,23 @@ pub fn build_context(bundle: &EvidenceBundle, token_budget: usize) -> Result<Dia
     if context.evidence.is_empty() && candidate_count > 0 {
         bail!("token budget {token_budget} leaves no room for evidence; increase --token-budget");
     }
+    let allowed: HashSet<&str> = context
+        .response_contract
+        .allowed_evidence_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let uncited: Vec<&str> = diagnosis_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !allowed.contains(id))
+        .collect();
+    if !uncited.is_empty() {
+        bail!(
+            "token budget {token_budget} is too small to include the evidence the diagnosis cites ({}); increase --token-budget",
+            uncited.join(", ")
+        );
+    }
     Ok(context)
 }
 
@@ -431,6 +461,7 @@ fn empty_context(
     token_budget: usize,
     candidate_count: usize,
     missing_information: Vec<MissingInformation>,
+    diagnosis: serde_json::Value,
 ) -> DiagnosticContext {
     let command = bundle.manifest.command.as_ref().map(|command| {
         let value = std::iter::once(&command.program)
@@ -485,7 +516,8 @@ fn empty_context(
             git_branch: git.and_then(|value| value.branch.clone()),
             git_dirty: git.map(|value| value.dirty),
         },
-        diagnosis: Some(crate::card::build(bundle, &[]).summary()),
+        // A bundle with no events has nothing to diagnose; say so by omission.
+        diagnosis: (!bundle.events.is_empty()).then_some(diagnosis),
         facts: Vec::new(),
         hypotheses: Vec::new(),
         missing_information,
@@ -497,6 +529,36 @@ fn empty_context(
             schema: analysis_schema(),
         },
     }
+}
+
+/// Every `event_id` the diagnosis names, so the contract can promise that each
+/// one is citable.
+fn diagnosis_evidence_ids(diagnosis: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if key == "event_id" {
+                        if let Some(id) = value.as_str() {
+                            out.push(id.to_owned());
+                        }
+                    }
+                    walk(value, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    walk(diagnosis, &mut ids);
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn finish_context(context: &mut DiagnosticContext, candidate_count: usize) -> Result<()> {

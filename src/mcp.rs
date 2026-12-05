@@ -43,6 +43,19 @@ pub fn run(args: McpArgs) -> Result<i32> {
             )?;
             continue;
         };
+        if request.is_array() {
+            // JSON-RPC batching is not supported; dropping the request would
+            // leave the client waiting for a response forever.
+            write_message(
+                &mut stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "batch requests are not supported" }
+                }),
+            )?;
+            continue;
+        }
         let id = request.get("id").cloned();
         let method = request
             .get("method")
@@ -244,7 +257,8 @@ fn call_tool(params: &Value, default_bundle: Option<&Path>) -> Result<Value> {
                 .get("max_chars")
                 .and_then(Value::as_u64)
                 .map(|value| value as usize)
-                .unwrap_or(6_000);
+                .unwrap_or(6_000)
+                .max(100);
             let evidence = EvidenceBundle::load(&bundle)?;
             let citation = cite::cite(&evidence, &evidence_id, max_chars)?;
             Ok(tool_text(&serde_json::to_string_pretty(&citation)?))
@@ -305,7 +319,8 @@ fn call_tool(params: &Value, default_bundle: Option<&Path>) -> Result<Value> {
             let context_lines = arguments
                 .get("context_lines")
                 .and_then(Value::as_u64)
-                .unwrap_or(20) as usize;
+                .unwrap_or(20)
+                .min(200) as usize;
             let result = code_read(Path::new(&path), line, context_lines)?;
             Ok(tool_text(&serde_json::to_string_pretty(&result)?))
         }

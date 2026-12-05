@@ -58,6 +58,9 @@ pub struct DiagnosisCard {
     pub first_cause: Option<Cause>,
     pub signals: Vec<Signal>,
     pub timeline: Vec<TimelineEntry>,
+    /// Events of the timeline that did not fit; never silent truncation.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub timeline_omitted: usize,
     pub impact: Impact,
     pub gaps: Vec<Gap>,
 }
@@ -108,6 +111,8 @@ pub struct Anchor {
     pub value: String,
     pub events: usize,
     pub errors: usize,
+    /// True when the operator asked for this object with `--entity`.
+    pub requested: bool,
     /// False when the anchor was inferred from non-error events because no
     /// failing event identified an object.
     pub authoritative: bool,
@@ -256,45 +261,78 @@ pub fn build(bundle: &EvidenceBundle, overrides: &[(String, String)]) -> Diagnos
     };
 
     let anchor = select_anchor(events, &errors, overrides);
-    // An explicitly selected object with nothing failing on it must not borrow
-    // another object's failure.
-    let first_cause = if anchor
-        .as_ref()
-        .is_some_and(|anchor| anchor.authoritative && anchor.errors == 0)
-    {
-        None
-    } else {
-        first_error.map(|event| Cause {
-            details: detail_fields(&event.fields),
-            event_id: event.event_id.clone(),
-            observed_at: event.timestamp.unwrap_or(event.observed_at),
-            severity: event.severity,
-            template: template(event),
-            message: excerpt(&event.message),
-            reason: cause_reason(event, &errors),
-        })
+    let anchor_filter = anchor.as_ref().map(|anchor| {
+        let pairs = if overrides.is_empty() {
+            vec![(anchor.key.as_str(), anchor.value.as_str())]
+        } else {
+            overrides
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect()
+        };
+        AnchorFilter { pairs }
+    });
+    // The cause must belong to the object the card names. A requested object
+    // with nothing failing on it borrows nothing; an anchor inferred from
+    // non-failing events falls back to the bundle-wide first failure, because
+    // in that case no failing event named an object at all.
+    let cause_event = match anchor.as_ref() {
+        Some(anchor) if anchor.errors > 0 => anchor_filter
+            .as_ref()
+            .and_then(|filter| first_failure_on(events, filter)),
+        Some(anchor) if anchor.requested => None,
+        _ => first_error,
     };
+    let first_cause = cause_event.map(|event| Cause {
+        details: detail_fields(&event.fields),
+        event_id: event.event_id.clone(),
+        observed_at: event.timestamp.unwrap_or(event.observed_at),
+        severity: event.severity,
+        template: template(event),
+        message: excerpt(&event.message),
+        reason: cause_reason(event, &errors),
+    });
 
-    let signals = anchor
+    let signals = anchor_filter
         .as_ref()
-        .and_then(|anchor| {
-            first_cause
-                .as_ref()
-                .map(|cause| signals_before(events, anchor, &cause.event_id))
-        })
+        .zip(first_cause.as_ref())
+        .map(|(filter, cause)| signals_before(events, filter, &cause.event_id))
         .unwrap_or_default();
 
-    let timeline = match &anchor {
-        Some(anchor) => timeline_for(events, |event| {
-            event.fields.get(&anchor.key).map(String::as_str) == Some(anchor.value.as_str())
-        }),
-        None => timeline_for(events, |event| {
-            event.severity.priority() >= Severity::Error.priority()
-        }),
+    let (timeline, timeline_omitted) = match (&anchor, &anchor_filter) {
+        (Some(anchor), Some(filter)) if anchor.events > 0 => timeline_for(
+            events,
+            |event| {
+                filter.matches(event)
+                    // An inferred object carries no failure of its own, so the
+                    // failures are shown beside its flow instead of hidden.
+                    || (!anchor.authoritative
+                        && event.severity.priority() >= Severity::Error.priority())
+            },
+            first_cause.as_ref(),
+        ),
+        (Some(_), _) => (Vec::new(), 0),
+        (None, _) => timeline_for(
+            events,
+            |event| event.severity.priority() >= Severity::Error.priority(),
+            first_cause.as_ref(),
+        ),
     };
 
-    let impact = impact(bundle, &errors, anchor.as_ref(), events);
-    let gaps = gaps(bundle, &coverage, &errors, anchor.as_ref());
+    let impact = impact(
+        bundle,
+        &errors,
+        anchor.as_ref(),
+        anchor_filter.as_ref(),
+        events,
+    );
+    let gaps = gaps(
+        bundle,
+        &coverage,
+        &errors,
+        anchor.as_ref(),
+        !overrides.is_empty(),
+    );
 
     let mut card = DiagnosisCard {
         protocol: CARD_PROTOCOL,
@@ -308,6 +346,7 @@ pub fn build(bundle: &EvidenceBundle, overrides: &[(String, String)]) -> Diagnos
         first_cause,
         signals,
         timeline,
+        timeline_omitted,
         impact,
         gaps,
     };
@@ -439,15 +478,18 @@ fn select_anchor(
     errors: &[&Event],
     overrides: &[(String, String)],
 ) -> Option<Anchor> {
-    if !overrides.is_empty() {
-        let (key, value) = overrides.first()?;
+    if let Some((key, value)) = overrides.first() {
+        // Every requested pair has to hold at once. A request that matches
+        // nothing still becomes the anchor, so the card can say so instead of
+        // diagnosing whatever object happens to be busiest.
         let matching: Vec<&Event> = events
             .iter()
-            .filter(|event| event.fields.get(key).map(String::as_str) == Some(value.as_str()))
+            .filter(|event| {
+                overrides.iter().all(|(key, value)| {
+                    event.fields.get(key).map(String::as_str) == Some(value.as_str())
+                })
+            })
             .collect();
-        if matching.is_empty() {
-            return None;
-        }
         return Some(Anchor {
             key: key.clone(),
             value: value.clone(),
@@ -456,6 +498,7 @@ fn select_anchor(
                 .iter()
                 .filter(|event| event.severity.priority() >= Severity::Error.priority())
                 .count(),
+            requested: true,
             authoritative: true,
         });
     }
@@ -468,31 +511,71 @@ fn select_anchor(
     busiest_entity(events.iter(), events, false)
 }
 
-/// The entity value that appears on the most events.
+/// One entity pair and what it observed.
+#[derive(Default)]
+struct Candidate {
+    occurrences: usize,
+    errors: usize,
+    first_failure: Option<DateTime<Utc>>,
+}
+
+/// The pairs that identify the object the card is about: every pair of an
+/// explicit request, or the pair of the anchor chosen from the evidence.
+struct AnchorFilter<'a> {
+    pairs: Vec<(&'a str, &'a str)>,
+}
+
+impl AnchorFilter<'_> {
+    fn matches(&self, event: &Event) -> bool {
+        self.pairs
+            .iter()
+            .all(|(key, value)| event.fields.get(*key).map(String::as_str) == Some(*value))
+    }
+}
+
+/// The entity that failed, ranked so a specific object beats a run-wide
+/// identifier: more failures first, then the key with more distinct values
+/// (a per-order key is more specific than a per-run one), then the busiest
+/// pair, then the earliest failure, and only then the names themselves.
 fn busiest_entity<'a>(
     pool: impl Iterator<Item = &'a Event>,
     all: &[Event],
     authoritative: bool,
 ) -> Option<Anchor> {
-    let mut counts: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
+    let mut candidates: BTreeMap<(&str, &str), Candidate> = BTreeMap::new();
+    let mut distinct: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
     for event in pool {
+        let failed = event.severity.priority() >= Severity::Error.priority();
+        let time = event.timestamp.unwrap_or(event.observed_at);
         for (key, value) in &event.fields {
             if !fields::is_entity_key(key) || !fields::is_entity_value(value) {
                 continue;
             }
-            let entry = counts
+            distinct
+                .entry(key.as_str())
+                .or_default()
+                .insert(value.as_str());
+            let candidate = candidates
                 .entry((key.as_str(), value.as_str()))
-                .or_insert((0, 0));
-            entry.0 += 1;
-            if event.severity.priority() >= Severity::Error.priority() {
-                entry.1 += 1;
+                .or_default();
+            candidate.occurrences += 1;
+            if failed {
+                candidate.errors += 1;
+                candidate.first_failure = Some(match candidate.first_failure {
+                    Some(seen) => seen.min(time),
+                    None => time,
+                });
             }
         }
     }
-    let best = counts
-        .into_iter()
-        .max_by(|left, right| left.1.0.cmp(&right.1.0).then_with(|| left.0.cmp(&right.0)))?;
-    let ((key, value), (_, errors)) = best;
+
+    let mut ranked: Vec<((&str, &str), Candidate)> = candidates.into_iter().collect();
+    ranked.sort_by(|(left_pair, left), (right_pair, right)| {
+        ranking(left_pair.0, left, &distinct)
+            .cmp(&ranking(right_pair.0, right, &distinct))
+            .then_with(|| right_pair.cmp(left_pair))
+    });
+    let ((key, value), candidate) = ranked.pop()?;
     let events = all
         .iter()
         .filter(|event| event.fields.get(key).map(String::as_str) == Some(value))
@@ -501,12 +584,50 @@ fn busiest_entity<'a>(
         key: key.to_owned(),
         value: value.to_owned(),
         events,
-        errors,
+        errors: candidate.errors,
+        requested: false,
         authoritative,
     })
 }
 
-fn signals_before(events: &[Event], anchor: &Anchor, cause_id: &str) -> Vec<Signal> {
+/// Higher is a better anchor.
+fn ranking<'a>(
+    key: &'a str,
+    candidate: &Candidate,
+    distinct: &BTreeMap<&'a str, std::collections::BTreeSet<&'a str>>,
+) -> (
+    bool,
+    usize,
+    usize,
+    usize,
+    Option<std::cmp::Reverse<DateTime<Utc>>>,
+) {
+    (
+        !is_grain_key(key),
+        candidate.errors,
+        distinct.get(key).map_or(0, |values| values.len()),
+        candidate.occurrences,
+        candidate.first_failure.map(std::cmp::Reverse),
+    )
+}
+
+/// Identifiers that name the whole run rather than one object. The bundle
+/// already carries its run id in the manifest, so a per-run field adds nothing
+/// to "which object failed".
+fn is_grain_key(key: &str) -> bool {
+    matches!(key, "run_id" | "correlation_id" | "run" | "correlation")
+}
+
+/// The earliest failing event that belongs to the anchor.
+fn first_failure_on<'a>(events: &'a [Event], filter: &AnchorFilter<'_>) -> Option<&'a Event> {
+    events
+        .iter()
+        .filter(|event| event.severity.priority() >= Severity::Error.priority())
+        .filter(|event| filter.matches(event))
+        .min_by_key(|event| (event.timestamp.unwrap_or(event.observed_at), event.seq))
+}
+
+fn signals_before(events: &[Event], filter: &AnchorFilter<'_>, cause_id: &str) -> Vec<Signal> {
     let Some(cause) = events.iter().find(|event| event.event_id == cause_id) else {
         return Vec::new();
     };
@@ -516,9 +637,7 @@ fn signals_before(events: &[Event], anchor: &Anchor, cause_id: &str) -> Vec<Sign
         .iter()
         .filter(|event| event.event_id != cause_id)
         .filter(|event| event.severity.priority() >= Severity::Warn.priority())
-        .filter(|event| {
-            event.fields.get(&anchor.key).map(String::as_str) == Some(anchor.value.as_str())
-        })
+        .filter(|event| filter.matches(event))
         .filter(|event| {
             let time = event.timestamp.unwrap_or(event.observed_at);
             time <= cause_time && cause_time - time <= window
@@ -532,15 +651,40 @@ fn signals_before(events: &[Event], anchor: &Anchor, cause_id: &str) -> Vec<Sign
             relation: format!("warned within {SIGNAL_WINDOW_SECONDS}s before the first failure"),
         })
         .collect();
-    signals.sort_by_key(|signal| signal.observed_at);
+    // The warnings closest to the failure explain it best; the earliest ones in
+    // a long window are the least relevant.
+    signals.sort_by_key(|signal| std::cmp::Reverse(signal.observed_at));
     signals.truncate(MAX_SIGNALS);
+    signals.sort_by_key(|signal| signal.observed_at);
     signals
 }
 
-fn timeline_for(events: &[Event], keep: impl Fn(&Event) -> bool) -> Vec<TimelineEntry> {
-    let mut entries: Vec<TimelineEntry> = events
+/// The longest timeline keeps the failure in view instead of the first 40
+/// events: the window is centred on the cause, and when the cause sits near
+/// either end the window slides to stay full.
+fn timeline_for(
+    events: &[Event],
+    keep: impl Fn(&Event) -> bool,
+    cause: Option<&Cause>,
+) -> (Vec<TimelineEntry>, usize) {
+    let mut selected: Vec<&Event> = events.iter().filter(|event| keep(event)).collect();
+    selected.sort_by_key(|event| (event.timestamp.unwrap_or(event.observed_at), event.seq));
+    let omitted = selected.len().saturating_sub(MAX_TIMELINE);
+    let window: &[&Event] = if omitted == 0 {
+        &selected
+    } else if let Some(index) = cause.and_then(|cause| {
+        selected
+            .iter()
+            .position(|event| event.event_id == cause.event_id)
+    }) {
+        let start = index.saturating_sub(MAX_TIMELINE / 2);
+        let end = (start + MAX_TIMELINE).min(selected.len());
+        &selected[end - MAX_TIMELINE..end]
+    } else {
+        &selected[selected.len() - MAX_TIMELINE..]
+    };
+    let timeline = window
         .iter()
-        .filter(|event| keep(event))
         .map(|event| TimelineEntry {
             event_id: event.event_id.clone(),
             observed_at: event.timestamp.unwrap_or(event.observed_at),
@@ -549,16 +693,18 @@ fn timeline_for(events: &[Event], keep: impl Fn(&Event) -> bool) -> Vec<Timeline
             message: excerpt(&event.message),
         })
         .collect();
-    entries.truncate(MAX_TIMELINE);
-    entries
+    (timeline, omitted)
 }
 
 fn impact(
     bundle: &EvidenceBundle,
     errors: &[&Event],
     anchor: Option<&Anchor>,
+    filter: Option<&AnchorFilter<'_>>,
     events: &[Event],
 ) -> Impact {
+    // Distinct values of the anchor key among failing events: the width of the
+    // failure, not the traffic of the object.
     let affected_entity_values = anchor
         .map(|anchor| {
             let mut values: Vec<&str> = errors
@@ -573,40 +719,43 @@ fn impact(
     // Distributions answer "which code/status", so they are scoped to the
     // timeline that matters: the anchored object. Without an anchor, every
     // warning and failure is all we have.
-    let scoped: Vec<&Event> = match anchor {
-        Some(anchor) => events
+    let scoped: Vec<&Event> = match filter {
+        Some(filter) => events
             .iter()
-            .filter(|event| {
-                event.fields.get(&anchor.key).map(String::as_str) == Some(anchor.value.as_str())
-            })
+            .filter(|event| filter.matches(event))
             .filter(|event| event.severity.priority() >= Severity::Warn.priority())
             .collect(),
         None => errors.to_vec(),
     };
     let mut by_severity: Vec<GroupCount> = all_severities()
         .into_iter()
-        .map(|severity| GroupCount {
-            key: severity.label().to_owned(),
-            events: bundle
+        .map(|severity| {
+            let events = bundle
                 .events
                 .iter()
                 .filter(|event| event.severity == severity)
-                .count(),
-            errors: bundle
-                .events
-                .iter()
-                .filter(|event| event.severity == severity)
-                .count(),
+                .count();
+            let errors = if severity.priority() >= Severity::Error.priority() {
+                events
+            } else {
+                0
+            };
+            GroupCount {
+                key: severity.label().to_owned(),
+                events,
+                errors,
+            }
         })
         .filter(|group| group.events > 0)
         .collect();
-    by_severity.sort_by(|left, right| right.events.cmp(&left.events));
+    by_severity.sort_by_key(|group| std::cmp::Reverse(group.events));
 
+    // The biggest failing pattern is the one worth reading first, so rank
+    // before taking the top few; warnings are not failures and are left out.
     let mut top_patterns: Vec<PatternCount> = bundle
         .patterns
         .iter()
-        .filter(|pattern| pattern.severity.priority() >= Severity::Warn.priority())
-        .take(MAX_PATTERNS)
+        .filter(|pattern| pattern.severity.priority() >= Severity::Error.priority())
         .map(|pattern| PatternCount {
             template: pattern.template.clone(),
             severity: pattern.severity,
@@ -620,12 +769,11 @@ fn impact(
                 .unwrap_or_default(),
         })
         .collect();
-    top_patterns.sort_by(|left, right| right.count.cmp(&left.count));
+    top_patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.count));
+    top_patterns.truncate(MAX_PATTERNS);
 
     let mut entities = entity_summary(&bundle.events, MAX_ENTITY_VALUES);
-    // Entity keys are ordered by distinct value count, which for `order_id` is
-    // just the number of orders. Error-bearing keys are the useful ones.
-    entities.sort_by(|left, right| right.events.cmp(&left.events));
+    entities.sort_by_key(|key| std::cmp::Reverse(key.events));
     entities.truncate(MAX_ENTITY_KEYS);
 
     Impact {
@@ -656,7 +804,9 @@ fn field_distributions(errors: &[&Event]) -> Vec<FieldDistribution> {
             };
             let entry = counts.entry(value.as_str()).or_insert((0, 0));
             entry.0 += 1;
-            entry.1 += 1;
+            if event.severity.priority() >= Severity::Error.priority() {
+                entry.1 += 1;
+            }
         }
         // A field with one value on every failing event is the failure itself,
         // not a distribution; a field with dozens of values is an identifier.
@@ -700,6 +850,7 @@ fn gaps(
     coverage: &Coverage,
     errors: &[&Event],
     anchor: Option<&Anchor>,
+    requested: bool,
 ) -> Vec<Gap> {
     let mut gaps: Vec<Gap> = base_missing_information(bundle)
         .into_iter()
@@ -745,23 +896,50 @@ fn gaps(
         });
     }
     if let Some(anchor) = anchor
+        && anchor.events > 0
         && anchor.errors == 0
         && !errors.is_empty()
     {
+        // Word this for what actually happened: a requested object is a claim
+        // the operator made; an inferred anchor is only the busiest identifier.
+        let (what, impact) = if requested {
+            (
+                "requested object",
+                "The bundle's failure belongs to a different object; do not attribute it to this one",
+            )
+        } else {
+            (
+                "inferred object",
+                "The failures name no object, so this anchor is only the busiest identifier",
+            )
+        };
         gaps.push(Gap {
             id: "object_has_no_failures".to_owned(),
             description: format!(
-                "The selected object `{}={}` has no failing event",
+                "The {what} `{}={}` has no failing event",
                 anchor.key, anchor.value
             ),
-            impact: "The bundle's failure belongs to a different object; do not attribute it to this one"
-                .to_owned(),
+            impact: impact.to_owned(),
         });
     }
-    if !errors.is_empty() && coverage.entity_ratio == 0.0 {
+    if requested
+        && let Some(anchor) = anchor
+        && anchor.events == 0
+    {
+        gaps.push(Gap {
+            id: "requested_object_not_found".to_owned(),
+            description: format!(
+                "No event matches the requested object `{}={}`",
+                anchor.key, anchor.value
+            ),
+            impact: "The card cannot describe an object the logs do not mention".to_owned(),
+        });
+    }
+    let unattributed = errors.iter().filter(|event| !has_entity(event)).count();
+    if unattributed > 0 {
         gaps.push(Gap {
             id: "unattributed_failures".to_owned(),
-            description: format!("{} failing events identify no entity", errors.len()),
+            description: format!("{unattributed} failing events identify no entity"),
             impact: "The card can say a failure happened but not what it happened to".to_owned(),
         });
     }
@@ -862,6 +1040,10 @@ fn all_severities() -> Vec<Severity> {
     ]
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 fn ratio(part: usize, total: usize) -> f64 {
     if total == 0 {
         return 0.0;
@@ -908,6 +1090,15 @@ fn scrub(card: &mut DiagnosisCard, enabled: bool) {
     }
     for name in card.symptom.failed_tests.iter_mut() {
         *name = redact::text(name, true);
+    }
+    for key in card.impact.entities.iter_mut() {
+        for value in key.values.iter_mut() {
+            value.value = redact::text(&value.value, true);
+        }
+    }
+    for gap in card.gaps.iter_mut() {
+        gap.description = redact::text(&gap.description, true);
+        gap.impact = redact::text(&gap.impact, true);
     }
 }
 
@@ -956,9 +1147,25 @@ pub fn render(card: &DiagnosisCard) -> String {
     out.push_str("\n## Symptom\n\n");
     out.push_str(&format!("- {}\n", card.symptom.outcome));
     out.push_str(&format!(
-        "- {} failing events ({} critical), {} sanitizer findings\n",
-        card.symptom.error_events, card.symptom.critical_events, card.symptom.sanitizer_findings
+        "- {} failing {} ({} critical), {} sanitizer findings\n",
+        card.symptom.error_events,
+        if card.symptom.error_events == 1 {
+            "event"
+        } else {
+            "events"
+        },
+        card.symptom.critical_events,
+        card.symptom.sanitizer_findings
     ));
+    if let Some(first) = &card.symptom.first_error {
+        out.push_str(&format!(
+            "- first failure: `{}` {} {} — {}\n",
+            first.event_id,
+            first.observed_at.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+            first.severity.label(),
+            first.message
+        ));
+    }
     if !card.symptom.failed_tests.is_empty() {
         out.push_str(&format!(
             "- failed tests: {}\n",
@@ -1020,6 +1227,12 @@ pub fn render(card: &DiagnosisCard) -> String {
 
     if !card.timeline.is_empty() {
         out.push_str("\n## Timeline\n\n");
+        if card.timeline_omitted > 0 {
+            out.push_str(&format!(
+                "- … {} other events of this object omitted for length\n",
+                card.timeline_omitted
+            ));
+        }
         for entry in &card.timeline {
             out.push_str(&format!(
                 "- {} {} `{}` {}\n",

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -314,8 +314,15 @@ pub fn import_file(
         );
     }
     let raw_content = String::from_utf8_lossy(&bytes).into_owned();
+    // A record with no parseable timestamp is observed when the file was
+    // written, not when we imported it; otherwise it sorts after every dated line.
+    let observed_at = before
+        .modified()
+        .ok()
+        .map(DateTime::<Utc>::from)
+        .unwrap_or(imported_at);
     let options = ParseOptions {
-        observed_at: imported_at,
+        observed_at,
         redact_enabled,
         profile,
         format,
@@ -359,7 +366,7 @@ pub fn import_file(
                 path: path.to_path_buf(),
                 artifact,
                 byte_start: 0,
-                byte_end: size,
+                byte_end: collected,
             }],
         },
     })
@@ -407,11 +414,12 @@ pub fn parse_events(
     observed_at: DateTime<Utc>,
     profile: Option<&LogProfile>,
     format: LogFormat,
+    redact_enabled: bool,
     context: &CorrelationContext,
 ) -> Vec<Event> {
     let options = ParseOptions {
         observed_at,
-        redact_enabled: false,
+        redact_enabled,
         profile,
         format,
         context,
@@ -834,8 +842,11 @@ fn read_capped(path: &Path, start: u64, max_bytes: Option<u64>) -> Result<(Vec<u
         }
     }
     if truncated {
-        if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
-            bytes.truncate(end + 1);
+        match bytes.iter().rposition(|byte| *byte == b'\n') {
+            Some(end) => bytes.truncate(end + 1),
+            // The cap ended inside the first record: keep nothing rather than
+            // publish a fragment whose byte range looks valid.
+            None => bytes.clear(),
         }
     }
     Ok((bytes, truncated))
@@ -946,12 +957,25 @@ fn timestamp_from_fields(fields: &BTreeMap<String, String>) -> Option<DateTime<U
 
 /// The time value of a structured line, by any of the encodings logs use.
 fn parse_any_timestamp(text: &str) -> Option<DateTime<Utc>> {
-    let text = text.trim().trim_matches('"');
+    let text = text.trim().trim_matches(['"', '\'']);
     if text.is_empty() {
         return None;
     }
     if let Some(parsed) = parse_text_timestamp(text) {
-        return Some(parsed);
+        return plausible(parsed);
+    }
+    // ISO basic format (`20260901123456`) is common in C strftime output.
+    if text.len() == 14 && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(value) = chrono::NaiveDateTime::parse_from_str(text, "%Y%m%d%H%M%S") {
+            return plausible(value.and_utc());
+        }
+    }
+    // Fractional epochs (`1699999999.123`) appear in text logs too.
+    if text.len() >= 9 && text.contains('.') {
+        let raw: f64 = text.parse().ok()?;
+        let seconds = raw.trunc() as i64;
+        let nanos = ((raw - raw.trunc()) * 1_000_000_000.0) as u32;
+        return plausible(DateTime::from_timestamp(seconds, nanos)?);
     }
     // Epoch seconds, milliseconds, microseconds, nanoseconds.
     if text.len() >= 9 && text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -965,9 +989,16 @@ fn parse_any_timestamp(text: &str) -> Option<DateTime<Utc>> {
         } else {
             (raw, 0)
         };
-        return DateTime::from_timestamp(seconds, nanos);
+        return plausible(DateTime::from_timestamp(seconds, nanos)?);
     }
     None
+}
+
+/// Reject values that parse but cannot be log times: a 14-digit `20260901123456`
+/// read as millisecond-epoch lands in the year 2612 and sorts after everything.
+fn plausible(value: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let year = value.year();
+    (1970..=2100).contains(&year).then_some(value)
 }
 
 /// Structured text logs repeat the prefix on every line; the `msg` field is the

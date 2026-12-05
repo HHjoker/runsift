@@ -31,6 +31,7 @@ fn parses_spdlog_and_keeps_multiline_stack() {
         Utc::now(),
         None,
         LogFormat::Text,
+        true,
         &context(),
     );
 
@@ -52,6 +53,7 @@ fn keeps_plain_test_output_as_separate_events() {
         Utc::now(),
         None,
         LogFormat::Text,
+        true,
         &context(),
     );
     assert_eq!(events.len(), 3);
@@ -113,6 +115,7 @@ fn applies_custom_spdlog_profile() {
         Utc::now(),
         Some(&profile),
         LogFormat::Text,
+        true,
         &context(),
     );
     let _ = fs::remove_dir_all(directory);
@@ -188,6 +191,7 @@ fn parses_json_lines_with_structured_fields_and_numeric_levels() {
         Utc::now(),
         None,
         LogFormat::JsonLines,
+        true,
         &context(),
     );
 
@@ -218,6 +222,7 @@ fn parses_offsetless_timestamps_as_utc() {
         Utc::now(),
         None,
         LogFormat::Text,
+        true,
         &context(),
     );
 

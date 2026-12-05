@@ -51,11 +51,23 @@ RunSift 的实现：可归属 → `Event.fields` 里的实体键（`order_id`、
 | `verdict` + `coverage` | 这份日志够不够分析 | 有字段、有实体、有时间戳的事件比例 |
 | `symptom` | 发生了什么（退出码、失败测试、sanitizer、首条 error） | 运行结局 |
 | `anchor` | 失败落在哪个对象上 | 可归属 |
-| `first_cause` | 最先出错的是哪条、为什么是它 | 可区分 |
+| `first_cause` | 该对象最先出错的是哪条、为什么是它 | 可区分 |
 | `signals` | 失败之前有没有前兆（同对象、首因前 30 秒） | 可区分 |
-| `timeline` | 该对象的完整时间线（最多 40 条，按时间与 seq） | 可复核 |
+| `timeline` | 该对象的时间线（最多 40 条，按时间与 seq；以首因为中心取窗口，省略条数记在 `timeline_omitted`） | 可复核 |
 | `impact` | 影响面：严重度分布、top 模板、字段分布、受影响对象数 | 集合信号 |
 | `gaps` | 证据缺什么，以及缺了会怎样 | 诚实性 |
+
+### 锚点与首因的选择规则
+
+`anchor` 只回答"失败落在哪个对象上"，选择顺序是确定的：
+
+1. 显式 `--entity key=value`（可重复，全部按 AND 应用）优先；没命中任何事件时仍然
+   保留该锚点（`events: 0`），并给出 `requested_object_not_found`，不静默改判别的对象。
+2. 否则在失败事件里按下列元组取最大：**不是颗粒度过粗的键**（`run_id`、`correlation_id`
+   这类整批相同的字段排最后）、失败事件数、去重值数、出现次数、最早失败时间。
+3. `first_cause` 与 `signals` 都限定在锚点对象内。只有当锚点是从非失败事件推断出来
+   （例如日志里只有 info 带 `order_id`）时，才退回包内全局首条失败，并在 `gaps` 里说明
+   该锚点只是"最忙的标识"。
 
 ### 裁决阈值
 
@@ -72,11 +84,13 @@ RunSift 的实现：可归属 → `Event.fields` 里的实体键（`order_id`、
 `gaps` 分两类，都写成"缺什么 + 会怎样"：
 
 - 计算型：`unstructured_lines`、`no_entity_key`、`partial_entity_coverage`、
-  `missing_timestamps`、`unattributed_failures`、`object_has_no_failures`。
+  `missing_timestamps`、`unattributed_failures`（按"没有实体的失败事件数"计，只要有
+  就报，不要求整包完全无实体）、`object_has_no_failures`、`requested_object_not_found`。
 - 采集型：`truncated_events`、`truncated_logs` 等来自 `missing_information` 的条目。
 
-`object_has_no_failures` 是刻意加的：显式指定一个对象、但该对象没有任何失败事件时，
-首因必须是 `null`，不能借用别的对象的失败。
+`object_has_no_failures` 是刻意加的：指定（或推断出）一个对象、但该对象没有任何失败
+事件时，首因必须是 `null`，不能借用别的对象的失败；文案会区分 `requested object`
+（你指定的）与 `inferred object`（工具猜的），因为两者的可追责性不同。
 
 ## 五、打分：为什么现在不做
 

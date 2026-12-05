@@ -25,7 +25,7 @@ budget rediscovering what the bundle already knew. Version 3 puts the
   },
   "outcome": "`./payment-service --scenario decline` failed with exit code 7",
   "exit_code": 7,
-  "failed_tests": 1,
+  "failed_tests": [],
   "error_events": 2,
   "first_cause": {
     "event_id": "evt_1a2b3c4d",
@@ -45,8 +45,8 @@ budget rediscovering what the bundle already knew. Version 3 puts the
   "before_the_failure": [],
   "affected_entity_values": 1,
   "top_patterns": [{ "template": "payment declined code=<code> order=<num>", "count": 206 }],
-  "field_distributions": [{ "field": "code", "values": [{ "value": "51", "events": 2, "errors": 1 }] }],
-  "gaps": [{ "id": "no_baseline", "description": "No successful run is available for comparison" }]
+  "field_distributions": [{ "key": "code", "values": [{ "value": "51", "events": 2, "errors": 1 }] }],
+  "gaps": [{ "id": "missing_tests", "description": "No structured CTest/GoogleTest report was provided" }]
 }
 ```
 
@@ -71,6 +71,11 @@ a reader can resolve it with `runsift cite`.
   `budget.estimated_tokens`, and itself, so rebuilding a context from the same
   bundle always reproduces the same digest. The diagnosis is part of the digest.
 - `budget.estimated_tokens` includes the diagnosis, so it is never silently free.
+- The diagnosis cites evidence, so that evidence is promoted ahead of other
+  candidates: a budget too small to hold the first cause is rejected with an
+  actionable error instead of shipping a context whose conclusion cannot be
+  cited. Budgets below roughly 2000 tokens rarely fit a diagnosis plus its
+  evidence; the protocol minimum of 600 is a floor, not a working budget.
 - `analyze` reuses the bundle's `ai/context.json` after verifying that digest and
   the recorded protocol; a version 2 context is accepted, a context from another
   protocol is rejected with a `--rebuild-context` remedy.

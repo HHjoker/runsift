@@ -57,7 +57,7 @@ const ID_WORDS: &[&str] = &[
 ];
 
 /// Keys that look like identifiers but identify a process or signal, not an object.
-const ID_DENY: &[&str] = &["pid", "ppid", "tid", "sig"];
+const ID_DENY: &[&str] = &["pid", "ppid", "tid", "sig", "android"];
 
 /// Pull `key=value` pairs out of one log line.
 pub fn extract(message: &str) -> BTreeMap<String, String> {
@@ -73,8 +73,15 @@ pub fn extract(message: &str) -> BTreeMap<String, String> {
         if raw.starts_with('=') {
             continue;
         }
+        let quoted = raw.starts_with('"');
         let value = unquote(raw);
-        let value = value.trim_end_matches([',', '.', ';']).trim();
+        // Punctuation only separates bare tokens; inside quotes it is content,
+        // so `msg="deploy finished."` keeps its period.
+        let value = if quoted {
+            value.trim()
+        } else {
+            value.trim_end_matches([',', '.', ';']).trim()
+        };
         if value.is_empty() || value.len() > MAX_VALUE_BYTES {
             continue;
         }

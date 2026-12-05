@@ -72,7 +72,7 @@ local evidence bundle
 | Multiline events | Joins indented lines and common stack-trace forms |
 | Pattern aggregation | Normalizes timestamps, numbers, addresses, UUIDs, and IPs |
 | Evidence tracing | Adds stable IDs, original paths, and byte offsets |
-| Default redaction | Redacts bearer tokens, JWTs, API keys, passwords, and secrets |
+| Default redaction | Redacts bearer/basic auth, JWTs, PEM private keys, and `key=value` or JSON credentials (`SECRET_KEY`, `client_secret`, `"password": ...`), in messages, fields, and copied artifacts |
 | Git context | Records repository, commit, branch, and changed files |
 | Dual output | Generates JSON/JSONL for tools and Markdown for humans |
 | CI compatibility | Returns the wrapped command's exit code |
@@ -88,7 +88,7 @@ Historical evidence import is a first-class entry point:
 |---|---|
 | Complete-file import | Reads all bytes from existing logs without rerunning the program |
 | Files and directories | Imports multiple paths, immediate directory files, or nested files with `--recursive` |
-| Source integrity | Records original path, size, modification time, SHA-256, and byte-addressable evidence |
+| Source integrity | Records original path, size, modification time, SHA-256, and byte-addressable evidence; when a source is capped, `collected_bytes`, the segment range, and the SHA-256 all describe the collected prefix and the source is listed in `truncated_sources` |
 | Key information | Highlights WARN+, sanitizer output, and failure-related keywords even without an explicit level |
 | Developer summary | Produces source inventory, time range, severity counts, key-event timeline, and recurring patterns |
 | Case correlation | Groups historical evidence under a stable `case_id` without inventing a command or exit status |
@@ -140,7 +140,7 @@ and turns it into a conclusion a person or an agent can check:
 | Timestamps from fields | A `ts=` / `timestamp=` field orders events even when the line does not start with a time |
 | Object tracing | `query --entity order_id=4821` returns one object's ordered timeline |
 | Aggregation | `query --group-by field:code` turns twenty thousand lines into counts per value |
-| Entity inventory | `query --entities` reports which keys identify an object and how many distinct values each key has |
+| Entity inventory | `query --entities` reports which keys identify an object and how many distinct values each key has; `--min-severity`, `--since`, `--grep`, and `--field` still apply |
 | Diagnosis card | `card` prints the symptom, the anchor object, the first cause, the signals before it, the timeline, the impact, and the gaps |
 | Coverage verdict | The card says `strong`, `partial`, or `weak` with reasons, so a reader knows whether to trust the rest |
 | Explicit absence | A selected object with no failure events yields a `null` first cause plus an `object_has_no_failures` gap instead of borrowing another object's failure |
@@ -587,12 +587,16 @@ runsift mcp --bundle .runsift/runs/<run_id>
 | `bundle_context` | Build the token-budgeted diagnostic context without writing files |
 | `evidence_cite` | Resolve one evidence ID to the exact artifact bytes |
 | `evidence_search` | Search event messages, including INFO and unknown levels |
+| `evidence_query` | Run a field/entity filter with grouping over the bundle |
+| `diagnosis_card` | Return the diagnosis card as JSON, optionally anchored on an entity |
 | `code_read` | Read source lines around a stack-frame `file:line` |
 | `code_grep` | Search source with a regular expression and return `path:line` hits |
 
 The server is read-only by construction: it never runs the wrapped command,
 never calls a model adapter, and never writes into the bundle. A failed tool
-call returns a JSON-RPC error; server misconfiguration exits `70`.
+call returns a JSON-RPC error; server misconfiguration exits `70`. JSON-RPC
+batches are rejected with `-32600` rather than ignored, and the bounds the
+server advertises (`max_chars`, `context_lines`, `limit`) are enforced.
 
 ## spdlog compatibility
 

@@ -167,7 +167,14 @@ fn builds_budgeted_context_with_facts_and_explicit_gaps() {
             .allowed_evidence_ids
             .contains(&"evt_bad_length".to_owned())
     );
-    assert_eq!(context.evidence[0].evidence_id, "run_demo");
+    // Evidence the diagnosis cites is promoted so the budget cannot omit it.
+    assert_eq!(context.evidence[0].evidence_id, "evt_bad_length");
+    assert!(
+        context
+            .evidence
+            .iter()
+            .any(|evidence| evidence.evidence_id == "run_demo")
+    );
     let serialized = serde_json::to_string(&context).unwrap();
     assert!(!serialized.contains("supersecret"), "{serialized}");
     // The context opens with the card's conclusion, not just raw events.
@@ -233,7 +240,12 @@ fn omits_lower_priority_evidence_when_the_budget_is_full() {
     let context = build_context(&bundle, 4_000).unwrap();
     assert!(context.budget.estimated_tokens <= 4_000);
     assert!(context.budget.omitted_count > 0);
-    assert_eq!(context.evidence[0].evidence_id, "run_demo");
+    assert!(
+        context
+            .evidence
+            .iter()
+            .any(|evidence| evidence.evidence_id == "run_demo")
+    );
     assert!(
         context
             .missing_information

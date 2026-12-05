@@ -18,6 +18,11 @@ runsift mcp --bundle .runsift/runs/<run_id>
 - Notifications (no `id`) are never answered.
 - Unknown method: JSON-RPC `-32601`; malformed JSON: `-32700`; failed tool
   call: `-32602` with the tool's own error text.
+- Batch requests (a JSON array) are refused with `-32600`; this server speaks
+  one message per line and a batch would otherwise wait forever for a reply.
+- Advertised bounds are enforced, not decorative: `evidence_cite.max_chars` is
+  raised to its floor of 100, `code_read.context_lines` is capped at 200, and
+  `limit` is clamped to 1-100.
 - The process exits `0` at EOF on stdin and `70` if the server itself fails.
 - Every tool call may carry `bundle`; `--bundle` supplies the default.
 

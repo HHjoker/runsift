@@ -12,13 +12,18 @@ static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b")
-        .unwrap()
+    // Version and variant nibbles are not restricted: UUIDv7 is common now and
+    // a stricter pattern leaves one template per request.
+    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap()
 });
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap());
 static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b0x[0-9a-f]+\b").unwrap());
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:\d+\.\d+|\d+)\b").unwrap());
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    // A unit suffix belongs to the measurement (`5s`, `12ms`), otherwise every
+    // duration becomes a template of its own.
+    Regex::new(r"\b(?:\d+\.\d+|\d+)(?:ns|us|µs|ms|s|m|h|kb|mb|gb|kib|mib|gib|b)?\b").unwrap()
+});
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap());
 
 #[derive(Debug)]

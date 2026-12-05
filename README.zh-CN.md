@@ -69,7 +69,7 @@ CTest / 可执行程序
 | 多行事件 | 合并缩进内容和常见堆栈行 |
 | 模式聚合 | 归一化时间、数字、地址、UUID 和 IP 后合并同类事件 |
 | 证据追溯 | 每个事件包含稳定 ID、原始路径和字节偏移 |
-| 默认脱敏 | 处理 Bearer Token、JWT、API Key、密码和 Secret |
+| 默认脱敏 | 处理 Bearer/Basic 认证、JWT、PEM 私钥，以及 `key=value` 和 JSON 形态的凭证（`SECRET_KEY`、`client_secret`、`"password": ...`），消息、字段和复制产物都覆盖 |
 | Git 现场 | 记录仓库、commit、分支和修改文件 |
 | 双重输出 | 同时生成机器可读 JSON/JSONL 和人工可读 Markdown |
 | CI 兼容 | RunSift 返回被包装命令的退出码，不会掩盖失败 |
@@ -84,7 +84,7 @@ CTest / 可执行程序
 |---|---|
 | 完整文件导入 | 不重新运行程序，读取已有日志的全部字节 |
 | 文件和目录 | 支持多个路径、目录直接文件，以及使用 `--recursive` 递归导入 |
-| 来源完整性 | 记录原始路径、大小、修改时间、SHA-256 和字节级证据位置 |
+| 来源完整性 | 记录原始路径、大小、修改时间、SHA-256 和字节级证据位置；来源被截断时 `collected_bytes`、区间和 SHA-256 都描述已采集的前缀，并记入 `truncated_sources` |
 | 关键信息抽取 | 提取 WARN 以上、Sanitizer，以及没有明确级别的失败相关关键字 |
 | 开发者摘要 | 输出来源清单、时间范围、级别统计、关键事件时间线和重复模式 |
 | Case 关联 | 使用稳定 `case_id` 组织历史证据，不伪造不存在的命令和退出状态 |
@@ -136,7 +136,7 @@ CTest / 可执行程序
 | 字段时间 | 行首没有时间时，`ts=` / `timestamp=` 字段仍可用于排序 |
 | 追踪单个对象 | `query --entity order_id=4821` 返回该对象的完整时间线 |
 | 聚合 | `query --group-by field:code` 把两万行变成按错误码的计数 |
-| 实体清单 | `query --entities` 列出哪些键能标识对象、每个键有多少个不同取值 |
+| 实体清单 | `query --entities` 列出哪些键能标识对象、每个键有多少个不同取值；`--min-severity`、`--since`、`--grep`、`--field` 仍然生效 |
 | 诊断卡片 | `card` 输出症状、锚点对象、首因、首因前的信号、时间线、影响面与缺口 |
 | 覆盖度裁决 | 卡片用 `strong` / `partial` / `weak` 加理由说明这份日志是否值得信任 |
 | 显式「没有」 | 指定对象没有任何失败事件时，首因返回 `null` 并给 `object_has_no_failures`，不借用别的对象的失败 |
@@ -596,11 +596,15 @@ runsift mcp --bundle .runsift/runs/<run_id>
 | `bundle_context` | 不落盘地生成带 token 预算的诊断上下文 |
 | `evidence_cite` | 把单个证据 ID 还原成 artifact 原始字节 |
 | `evidence_search` | 搜索事件文本，包括 INFO 和未知级别 |
+| `evidence_query` | 在诊断包上执行字段/实体过滤并分组 |
+| `diagnosis_card` | 以 JSON 返回诊断卡片，可指定锚定对象 |
 | `code_read` | 读取栈帧 `file:line` 附近的源码行 |
 | `code_grep` | 用正则搜索源码，返回 `path:line` 命中 |
 
 服务在结构上就是只读的：不重跑被包裹的命令、不调用模型适配器、不往诊断包里写
-任何东西。工具调用失败返回 JSON-RPC 错误；服务自身出错以 `70` 退出。
+任何东西。工具调用失败返回 JSON-RPC 错误；服务自身出错以 `70` 退出。JSON-RPC
+批量请求以 `-32600` 明确拒绝而不是静默丢弃，声明过的边界（`max_chars`、
+`context_lines`、`limit`）会被强制执行。
 
 ## spdlog 格式
 
@@ -660,12 +664,13 @@ runsift import --log-profile examples/spdlog-profile.json ./field-logs
 
 诊断包默认进行基础脱敏，目前覆盖：
 
-- `Authorization: Bearer ...`
+- `Authorization: Bearer ...` / `Authorization: Basic ...` / `auth Token ...`
 - JWT
-- `api_key`
-- `access_token` / `auth_token`
+- PEM 私钥块
+- `api_key`、`access_token`、`auth_token`、`client_secret`，以及 `*_token`、`*_secret`、`*_password`、`*_key` 结尾的键
 - `password` / `passwd`
 - `secret`
+- 引号键形态（`"password": "..."`）和嵌套 JSON 对象里的凭证值
 
 命令行参数也使用相同规则脱敏；生成 AI 上下文时还会再次执行脱敏，包括读取旧诊断包
 的场景。

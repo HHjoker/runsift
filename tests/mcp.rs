@@ -335,3 +335,58 @@ level=error msg=\"payment declined\" order_id=4821 code=51 ts=2026-09-01T03:00:0
 
     let _ = fs::remove_dir_all(directory);
 }
+
+#[test]
+fn batch_requests_are_rejected_instead_of_dropped() {
+    let bundle = create_bundle("mcp-batch");
+    let responses = serve(
+        &bundle,
+        &[serde_json::json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "ping" }
+        ])],
+    );
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["error"]["code"], -32600);
+}
+
+#[test]
+fn advertised_schema_bounds_are_enforced() {
+    let bundle = create_bundle("mcp-bounds");
+    let event = first_event_id(&bundle);
+    let responses = serve(
+        &bundle,
+        &[
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "evidence_cite",
+                    "arguments": { "evidence_id": event, "max_chars": 1 }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_read",
+                    "arguments": { "path": "Cargo.toml", "line": 1, "context_lines": 4294967295u64 }
+                }
+            }),
+        ],
+    );
+    // A one-character cut is raised to the documented floor instead of cutting
+    // the citation to nothing; an absurd context is capped, not honoured.
+    assert!(
+        responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&event)
+    );
+    assert!(
+        responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .is_some()
+    );
+}

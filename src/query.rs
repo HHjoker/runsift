@@ -229,6 +229,9 @@ pub struct EntityKey {
     pub key: String,
     pub events: usize,
     pub distinct_values: usize,
+    /// Values cut by the per-key cap; truncation is reported, not silent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub values_omitted: usize,
     pub values: Vec<EntityValue>,
 }
 
@@ -237,6 +240,12 @@ pub struct EntityKey {
 /// `distinct_values` is the honest number; `values` only carries the busiest
 /// ones so the answer stays readable when a key has 200k values.
 pub fn entity_summary(events: &[Event], values_per_key: usize) -> Vec<EntityKey> {
+    let refs: Vec<&Event> = events.iter().collect();
+    entity_summary_refs(&refs, values_per_key)
+}
+
+/// Entity keys for an already-filtered view of the events.
+pub fn entity_summary_refs(events: &[&Event], values_per_key: usize) -> Vec<EntityKey> {
     struct Bucket {
         events: usize,
         errors: usize,
@@ -295,6 +304,7 @@ pub fn entity_summary(events: &[Event], values_per_key: usize) -> Vec<EntityKey>
                 key,
                 events: bucket.events,
                 distinct_values,
+                values_omitted: distinct_values.saturating_sub(values.len()),
                 values,
             }
         })
@@ -339,8 +349,17 @@ pub struct QueryRequest {
     pub limit: usize,
 }
 
+/// Upper bound for a single answer; a page longer than this is not readable.
+pub const MAX_QUERY_LIMIT: usize = 100;
+/// Distinct entity values listed per key before the rest are counted only.
+pub const MAX_ENTITY_VALUES: usize = 20;
+
 fn default_limit() -> usize {
     50
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl QueryRequest {
@@ -365,8 +384,7 @@ pub struct Answer {
     pub total: usize,
     pub correlation_id: String,
     pub schema_version: u32,
-    /// `None` when the request asked for the entity-key summary.
-    pub filter: Option<Filter>,
+    pub filter: Filter,
     pub matched: usize,
     pub shown: Vec<Event>,
     pub groups: Vec<(String, Vec<Group>)>,
@@ -375,110 +393,111 @@ pub struct Answer {
 
 impl Answer {
     pub fn to_json(&self) -> Value {
-        let mut body = json!({
+        json!({
             "protocol": "runsift.event-query",
             "protocol_version": 1,
             "bundle": self.bundle.display().to_string(),
             "correlation_id": self.correlation_id,
             "total": self.total,
-        });
-        if let Some(filter) = &self.filter {
-            body["filter"] = json!(filter.describe());
-            body["matched"] = json!(self.matched);
-            body["returned"] = json!(self.shown.len());
-            body["truncated"] = json!(self.matched > self.shown.len());
-            body["groups"] = json!(
-                self.groups
-                    .iter()
-                    .map(|(label, groups)| json!({
-                        "group_by": label,
-                        "groups": groups,
-                        "group_count": groups.len(),
-                    }))
-                    .collect::<Vec<_>>()
-            );
-            body["events"] = json!(self.shown);
-        } else {
-            body["entity_keys"] = json!(self.entity_keys);
-        }
-        body
+            "filter": self.filter.describe(),
+            "matched": self.matched,
+            // `returned` counts rows; an entity summary returns keys, not events.
+            "returned": if self.entity_keys.is_empty() { self.shown.len() } else { self.entity_keys.len() },
+            "truncated": self.matched > self.shown.len() || self.entity_keys.iter().any(|key| key.values_omitted > 0),
+            "groups": self
+                .groups
+                .iter()
+                .map(|(label, groups)| json!({
+                    "group_by": label,
+                    "groups": groups,
+                    "group_count": groups.len(),
+                }))
+                .collect::<Vec<_>>(),
+            "events": self.shown,
+            "entity_keys": self.entity_keys,
+        })
     }
 
     pub fn render(&self) -> String {
         let mut out = String::new();
-        match &self.filter {
-            None => {
-                out.push_str(&format!(
-                    "bundle {} ({} events, schema {})\n",
-                    self.bundle.display(),
-                    self.total,
-                    self.schema_version
-                ));
-                if self.entity_keys.is_empty() {
-                    out.push_str(
-                        "no entity key found: no event carries a *_id field, so nothing in this log can be traced\n",
-                    );
-                }
-                for key in &self.entity_keys {
-                    out.push_str(&format!(
-                        "{}: {} events, {} distinct values\n",
-                        key.key, key.events, key.distinct_values
-                    ));
-                    for value in &key.values {
-                        out.push_str(&format!(
-                            "  {:<24} {:>6} events {:>6} errors  first {}\n",
-                            value.value, value.events, value.errors, value.first_event_id
-                        ));
-                    }
-                }
+        out.push_str(&format!(
+            "bundle {} ({} events, schema {})\n{}\n",
+            self.bundle.display(),
+            self.total,
+            self.schema_version,
+            self.filter.describe()
+        ));
+        out.push_str(&format!(
+            "matched {} events, showing {}\n",
+            self.matched,
+            if self.entity_keys.is_empty() {
+                self.shown.len().to_string()
+            } else {
+                format!("{} entity key(s)", self.entity_keys.len())
             }
-            Some(filter) => {
+        ));
+        if self.entity_keys.is_empty() && self.matched == 0 {
+            out.push_str(
+                "no event matched; widen the filter instead of assuming the log is clean\n",
+            );
+        }
+        if !self.entity_keys.is_empty() && self.entity_keys.iter().all(|key| key.values.is_empty())
+        {
+            out.push_str(
+                "no entity key found: no matched event carries a *_id field, so nothing here can be traced\n",
+            );
+        }
+        for key in &self.entity_keys {
+            out.push_str(&format!(
+                "{}: {} events, {} distinct values\n",
+                key.key, key.events, key.distinct_values
+            ));
+            for value in &key.values {
                 out.push_str(&format!(
-                    "bundle {} ({} events, {})\n",
-                    self.bundle.display(),
-                    self.total,
-                    filter.describe()
+                    "  {:<24} {:>6} events {:>6} errors  first {}\n",
+                    value.value, value.events, value.errors, value.first_event_id
                 ));
-                out.push_str(&format!(
-                    "matched {} events, showing {}\n",
-                    self.matched,
-                    self.shown.len()
-                ));
-                for (label, groups) in &self.groups {
-                    out.push_str(&format!("group by {label}\n"));
-                    for group in groups {
-                        out.push_str(&format!(
-                            "  {:<44} {:>7} events {:>7} errors  {} .. {}\n",
-                            group.key,
-                            group.count,
-                            group.error_count,
-                            group
-                                .first_seen_at
-                                .map(|time| time.to_rfc3339())
-                                .unwrap_or_default(),
-                            group
-                                .last_seen_at
-                                .map(|time| time.to_rfc3339())
-                                .unwrap_or_default(),
-                        ));
-                    }
-                }
-                if !self.groups.is_empty() {
-                    out.push('\n');
-                }
-                for event in &self.shown {
-                    out.push_str(&format!(
-                        "{} {} {} {}\n",
-                        event
-                            .timestamp
-                            .unwrap_or(event.observed_at)
-                            .format("%Y-%m-%dT%H:%M:%S%.3fZ"),
-                        event.severity.label(),
-                        event.event_id,
-                        excerpt(&event.message, 160)
-                    ));
-                }
             }
+            if key.values_omitted > 0 {
+                out.push_str(&format!(
+                    "  ... {} more value(s) not shown (--limit or key cap)\n",
+                    key.values_omitted
+                ));
+            }
+        }
+        for (label, groups) in &self.groups {
+            out.push_str(&format!("group by {label}\n"));
+            for group in groups {
+                out.push_str(&format!(
+                    "  {:<44} {:>7} events {:>7} errors  {} .. {}\n",
+                    group.key,
+                    group.count,
+                    group.error_count,
+                    group
+                        .first_seen_at
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_default(),
+                    group
+                        .last_seen_at
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+        if !self.groups.is_empty() {
+            out.push('\n');
+        }
+        for event in &self.shown {
+            out.push_str(&format!(
+                "{} {} {} {}\n",
+                event
+                    .timestamp
+                    .unwrap_or(event.observed_at)
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+                event.severity.label(),
+                event.event_id,
+                excerpt(&event.message, 160)
+            ));
         }
         out
     }
@@ -486,57 +505,61 @@ impl Answer {
 
 /// Run one request against the bundle on disk.
 pub fn execute(bundle_path: &Path, request: &QueryRequest) -> Result<Answer> {
+    if request.limit == 0 || request.limit > MAX_QUERY_LIMIT {
+        bail!("limit must be between 1 and {MAX_QUERY_LIMIT}");
+    }
     let bundle = EvidenceBundle::load(bundle_path)?;
     let total = bundle.events.len();
-
-    if request.entity_keys_only {
-        return Ok(Answer {
-            bundle: bundle_path.to_path_buf(),
-            total,
-            correlation_id: bundle.manifest.run_id,
-            schema_version: bundle.manifest.schema_version,
-            filter: None,
-            matched: 0,
-            shown: Vec::new(),
-            groups: Vec::new(),
-            entity_keys: entity_summary(&bundle.events, request.limit.clamp(1, 20)),
-        });
-    }
-
     let filter = request.filter()?;
     let matched: Vec<&Event> = bundle
         .events
         .iter()
         .filter(|event| filter.matches(event))
         .collect();
-    let groups = request
-        .group_by
-        .iter()
-        .map(|spec| GroupBy::parse(spec))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .map(|by| {
-            let mut buckets = group(&matched, &by);
-            buckets.truncate(request.limit);
-            (by.label(), buckets)
-        })
-        .collect::<Vec<_>>();
-    let shown: Vec<Event> = matched
-        .iter()
-        .take(request.limit)
-        .map(|event| (*event).clone())
-        .collect();
+
+    // The entity summary is a different shape, not a different query: filters
+    // still apply, so `--entities --min-severity error` answers a real question.
+    let entity_keys = if request.entity_keys_only {
+        entity_summary_refs(&matched, MAX_ENTITY_VALUES)
+    } else {
+        Vec::new()
+    };
+    let groups = if request.entity_keys_only {
+        Vec::new()
+    } else {
+        request
+            .group_by
+            .iter()
+            .map(|spec| GroupBy::parse(spec))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .map(|by| {
+                let mut buckets = group(&matched, &by);
+                buckets.truncate(request.limit);
+                (by.label(), buckets)
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown: Vec<Event> = if request.entity_keys_only {
+        Vec::new()
+    } else {
+        matched
+            .iter()
+            .take(request.limit)
+            .map(|event| (*event).clone())
+            .collect()
+    };
 
     Ok(Answer {
         bundle: bundle_path.to_path_buf(),
         total,
         correlation_id: bundle.manifest.run_id,
         schema_version: bundle.manifest.schema_version,
+        filter,
         matched: matched.len(),
         shown,
         groups,
-        entity_keys: Vec::new(),
-        filter: Some(filter),
+        entity_keys,
     })
 }
 

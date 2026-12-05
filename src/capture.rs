@@ -178,6 +178,7 @@ pub fn run(args: RunArgs) -> Result<i32> {
         finished_at,
         log_profile.as_ref(),
         args.log_format,
+        redact_enabled,
         &context,
     ));
     events.extend(logs::parse_events(
@@ -188,6 +189,7 @@ pub fn run(args: RunArgs) -> Result<i32> {
         finished_at,
         log_profile.as_ref(),
         args.log_format,
+        redact_enabled,
         &context,
     ));
 
