@@ -40,6 +40,21 @@ runsift investigate .runsift/cases/batch-demo --question 'A17 的差额出现在
 结合进度及重复采样判断持续停滞。之后接入 Release 崩溃报告或 dump，
 按构建标识匹配同一次发布归档的符号。
 
+## v1.0.0 已交付：协议冻结与第一个完整版本
+
+1.0 不是新功能版本，而是把 0.6–0.9 的能力收成一个可以长期依赖的版本：
+
+- 冻结证据 schema `5`、诊断上下文协议 `3`、分析信封协议 `1`、对比协议 `1`、
+  MCP 工具面 v1；只允许新增可选字段，已有字段的含义在 `1.x` 内不变。
+- 稳定性承诺、废弃策略和版本规则写在 [protocols.md](protocols.md)。
+- 冻结版格式说明：[evidence-schema-v5.md](evidence-schema-v5.md)。
+- 升级路径：[migration-1.0.md](migration-1.0.md)。
+- `CHANGELOG.md`、`CONTRIBUTING.md`、`SECURITY.md` 补齐。
+- 协议版本有回归测试（`tests/protocols.rs`），常量意外改动会让 CI 失败。
+
+不做：Windows 适配（证据格式与大部分命令与平台无关，只有活体采集在
+`#[cfg(unix)]` 后面）、自动重跑、内建模型。
+
 ## v0.9.0 已交付：失败链、静默窗口、基线与前后对比
 
 0.9 解决「修了之后到底好没好」：

@@ -1,6 +1,6 @@
 [package]
 name = "runsift"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Turn runtime evidence into traceable diagnostic context for developers and AI"

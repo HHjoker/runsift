@@ -16,12 +16,12 @@ command and adapter. This keeps the fundamental problem separate: giving humans
 and downstream AI concise, verifiable evidence of what happened.
 
 > [!IMPORTANT]
-> RunSift is at an early stage. Evidence schemas and command-line options may
-> change before `1.0`. The Rust library API is also experimental. RunSift
-> `0.9` writes evidence schema version `5`, diagnostic-context protocol version
-> `3`, and comparison protocol version `1`. Bundles with schema version `2`,
-> `3`, and `4` remain readable, and contexts written with protocol version `2`
-> are still accepted.
+> RunSift `1.0` freezes the on-disk formats and the CLI surface. Evidence schema
+> `5`, diagnostic-context protocol `3`, comparison protocol `1`, and the MCP
+> surface are stable for the whole `1.x` line: only optional fields may be
+> added. Bundles with schema `2`–`4` remain readable, and contexts written with
+> protocol `2` are still accepted. The Rust library API is not frozen; see
+> [docs/protocols.md](docs/protocols.md) for exactly what is promised.
 
 ## Why RunSift?
 
@@ -865,13 +865,15 @@ require replacing spdlog or modifying C++ business logic.
 - [ ] `failure_chain` product with stall and gap detection
 - [ ] `runsift compare <before> <after>` verification loop
 
-### Phase six: comparison and protocol stability — current
+### Phase six: comparison and protocol stability — delivered in 1.0
 
 - `runsift compare <before> <after>` with `runsift.comparison` protocol `1`
 - Failure chains, silent windows, and baseline-aware pattern counts in the card
 - Five injected-fault fixtures that assert first-cause recall inside an
   8,000-token context
-- Frozen evidence, context, and MCP protocols with a migration guide
+- Frozen evidence, context, comparison, and MCP protocols, with the stability
+  rules in [docs/protocols.md](docs/protocols.md) and the change history in
+  [CHANGELOG.md](CHANGELOG.md)
 
 ### Phase seven: general ecosystem
 
@@ -881,6 +883,14 @@ require replacing spdlog or modifying C++ business logic.
 - [ ] Pluggable inputs, parsers, and outputs
 
 The roadmap communicates direction, not compatibility or delivery commitments.
+
+## Stability and changes
+
+- [Protocol stability in 1.0](docs/protocols.md): what the `1.x` promise covers
+  and how deprecations work.
+- [Evidence schema v5](docs/evidence-schema-v5.md): the frozen bundle format.
+- [Migrating from 0.x](docs/migration-1.0.md), [changelog](CHANGELOG.md),
+  [contributing](CONTRIBUTING.md), and [security policy](SECURITY.md).
 
 ## Development
 

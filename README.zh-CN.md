@@ -13,10 +13,10 @@ RunSift 是一个本地优先、模型无关的工程诊断上下文工具。它
 后续的人或 AI 获得精简、可靠并且可以回到原始现场的证据。
 
 > [!IMPORTANT]
-> 项目目前处于早期开发阶段，证据格式和命令行参数在 `1.0` 之前可能调整。
-> Rust library API 目前也不保证稳定。RunSift `0.9` 生成的证据格式版本为 `5`，
-> 诊断上下文协议版本为 `3`，对比结果协议版本为 `1`；继续读取 schema v2/v3/v4 证据包，
-> 协议 v2 的旧上下文也能被读取。
+> RunSift `1.0` 起冻结磁盘格式与命令行接口：证据 schema `5`、诊断上下文协议 `3`、
+> 对比协议 `1` 以及 MCP 工具面在整个 `1.x` 线内保持稳定，只允许新增可选字段。schema
+> v2/v3/v4 的证据包仍可读取，协议 v2 的旧上下文也被接受。Rust library API 不在冻结
+> 范围内，具体承诺见 [docs/protocols.md](docs/protocols.md)。
 
 ## 为什么需要 RunSift
 
@@ -841,12 +841,13 @@ spdlog。
 - [ ] `failure_chain` 产物，含停滞与空洞检测
 - [ ] `runsift compare <before> <after>` 验证闭环
 
-### 阶段六：对比与协议稳定（当前）
+### 阶段六：对比与协议稳定（1.0 已交付）
 
 - [x] `runsift compare <before> <after>`，`runsift.comparison` 协议 `1`
 - [x] 卡片里的失败链、静默窗口、基线感知的模式计数
 - [x] 五份注入故障 fixture，断言 8000 token 上下文内能引用首因
-- [ ] 冻结证据、上下文与 MCP 协议，并给出迁移说明
+- [x] 冻结证据、上下文、对比与 MCP 协议：稳定性规则见
+  [docs/protocols.md](docs/protocols.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)
 
 ### 阶段七：通用生态
 
@@ -856,6 +857,13 @@ spdlog。
 - [ ] 可插拔输入、解析器和输出端
 
 路线图表达方向，不代表兼容性或发布时间承诺。
+
+## 稳定性与变更
+
+- [1.0 的协议稳定性](docs/protocols.md)：`1.x` 承诺覆盖什么、废弃怎么走。
+- [证据 schema v5](docs/evidence-schema-v5.md)：冻结的诊断包格式。
+- [从 0.x 升级到 1.0](docs/migration-1.0.md)、[变更记录](CHANGELOG.md)、
+  [参与贡献](CONTRIBUTING.md)、[安全策略](SECURITY.md)。
 
 ## 开发
 
