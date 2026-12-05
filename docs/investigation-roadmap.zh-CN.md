@@ -40,7 +40,22 @@ runsift investigate .runsift/cases/batch-demo --question 'A17 的差额出现在
 结合进度及重复采样判断持续停滞。之后接入 Release 崩溃报告或 dump，
 按构建标识匹配同一次发布归档的符号。
 
-## v0.7 修复复核和案例反馈
+## v0.7.0 已交付：有界采集与 MCP 工具面
+
+海量日志先止血再谈分析：`--max-events` 与 `--max-log-bytes` 给内存设硬上限，
+被丢弃的事件数和被截断的来源写进 `manifest.json`，并作为缺口进入
+`missing_information`。解析层拆出 `RecordSource` 接口，`--log-format json-lines`
+作为第二种结构化来源接入，后续格式只需新增解析实现，不改采集循环。
+
+`runsift mcp` 提供只读 MCP stdio 工具面：`bundle_overview`、`bundle_context`、
+`evidence_cite`、`evidence_search`、`code_read`、`code_grep`。Agent 不再把整份
+日志塞进 prompt，而是先看概览、再按证据 ID 取原始字节、最后用栈帧的 `file:line`
+去读源码。它不重跑命令、不调用模型、不往诊断包里写东西。
+
+`0.7.0` 不做的部分：裸地址符号化（运行时地址缺 load base，留给 core 文件版本）、
+以历史成功运行为基线的 diff、`failure_chain` 产物、`compare` 验证闭环。
+
+## v0.8 修复复核和案例反馈
 
 在同一案件中保存修复前后的证据。用相同输入或可比批次核对原失败条件、
 实际输出和业务约束。Agent 可基于已确认的案例提出新的解析映射、

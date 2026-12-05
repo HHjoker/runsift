@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 
 use chrono::Utc;
+use runsift::cli::LogFormat;
 use runsift::logs;
 use runsift::model::{CorrelationContext, Severity};
 use runsift::profile::LogProfile;
@@ -29,6 +30,7 @@ fn parses_spdlog_and_keeps_multiline_stack() {
         input,
         Utc::now(),
         None,
+        LogFormat::Text,
         &context(),
     );
 
@@ -49,6 +51,7 @@ fn keeps_plain_test_output_as_separate_events() {
         "test started\nexpected 10\nactual 8\n",
         Utc::now(),
         None,
+        LogFormat::Text,
         &context(),
     );
     assert_eq!(events.len(), 3);
@@ -68,8 +71,17 @@ fn redaction_does_not_change_original_byte_offsets() {
         .write_all(b"[error] password=secret-value\n[info] done\n")
         .unwrap();
 
-    let collected =
-        logs::collect(snapshot, "logs/000", Utc::now(), true, None, &context()).unwrap();
+    let collected = logs::collect(
+        snapshot,
+        "logs/000",
+        Utc::now(),
+        true,
+        None,
+        LogFormat::Text,
+        None,
+        &context(),
+    )
+    .unwrap();
     let events = &collected.deltas[0].events;
     assert_eq!(events[0].message, "[error] password=<redacted>");
     assert_eq!(events[1].evidence.byte_start, 500 + 30);
@@ -100,6 +112,7 @@ fn applies_custom_spdlog_profile() {
         "2026/07/30 10:01:02.123 | error | 17 | parser | invalid record\n",
         Utc::now(),
         Some(&profile),
+        LogFormat::Text,
         &context(),
     );
     let _ = fs::remove_dir_all(directory);
@@ -133,8 +146,17 @@ fn recovers_tail_from_renamed_rotation_file() {
     fs::rename(&current, &rotated).unwrap();
     fs::write(&current, "[info] after rotation\n").unwrap();
 
-    let collected =
-        logs::collect(snapshot, "logs/000", Utc::now(), true, None, &context()).unwrap();
+    let collected = logs::collect(
+        snapshot,
+        "logs/000",
+        Utc::now(),
+        true,
+        None,
+        LogFormat::Text,
+        None,
+        &context(),
+    )
+    .unwrap();
     let messages = collected
         .deltas
         .iter()
@@ -149,5 +171,60 @@ fn recovers_tail_from_renamed_rotation_file() {
     assert_eq!(
         messages,
         vec!["[error] before rotation", "[info] after rotation"]
+    );
+}
+
+#[test]
+fn parses_json_lines_with_structured_fields_and_numeric_levels() {
+    let input = "\
+{\"time\":\"2026-08-02T10:00:00.100Z\",\"level\":50,\"msg\":\"record length 18 is invalid\",\"thread\":17,\"logger\":\"parser\",\"file\":\"parser.cpp:42\"}
+{\"time\":\"2026-08-02T10:00:00.300Z\",\"level\":60,\"msg\":\"fatal: allocator exhausted\"}
+";
+    let events = logs::parse_events(
+        "app.jsonl".as_ref(),
+        "logs/app.jsonl",
+        0,
+        input,
+        Utc::now(),
+        None,
+        LogFormat::JsonLines,
+        &context(),
+    );
+
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].severity, Severity::Error);
+    assert_eq!(events[0].thread_id.as_deref(), Some("17"));
+    assert_eq!(events[0].logger.as_deref(), Some("parser"));
+    assert_eq!(
+        events[0].fields.get("file").map(String::as_str),
+        Some("parser.cpp:42")
+    );
+    assert_eq!(events[0].message, "record length 18 is invalid");
+    assert_eq!(
+        events[0].timestamp.unwrap().to_rfc3339(),
+        "2026-08-02T10:00:00.100+00:00"
+    );
+    assert_eq!(events[1].severity, Severity::Critical);
+    assert_eq!(events[1].evidence.byte_start, events[0].evidence.byte_end);
+}
+
+#[test]
+fn parses_offsetless_timestamps_as_utc() {
+    let events = logs::parse_events(
+        "app.log".as_ref(),
+        "logs/app.log",
+        0,
+        "2026-08-02 10:00:00.200 [error] boom\n",
+        Utc::now(),
+        None,
+        LogFormat::Text,
+        &context(),
+    );
+
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].severity, Severity::Error);
+    assert_eq!(
+        events[0].timestamp.unwrap().to_rfc3339(),
+        "2026-08-02T10:00:00.200+00:00"
     );
 }

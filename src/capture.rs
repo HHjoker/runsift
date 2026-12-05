@@ -107,26 +107,43 @@ pub fn run(args: RunArgs) -> Result<i32> {
     let stderr_reader = spawn_reader(stderr, Stream::Stderr, sender);
     let mut captured_stdout = String::new();
     let mut captured_stderr = String::new();
+    let mut truncated_sources: Vec<PathBuf> = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
 
     for chunk in receiver {
         match chunk.stream {
             Stream::Stdout => {
                 std::io::stdout().write_all(&chunk.bytes)?;
                 std::io::stdout().flush()?;
-                captured_stdout.push_str(&redact::text(
-                    &String::from_utf8_lossy(&chunk.bytes),
+                append_capped(
+                    &mut captured_stdout,
+                    &mut stdout_truncated,
+                    &chunk.bytes,
+                    args.max_log_bytes,
                     redact_enabled,
-                ));
+                );
             }
             Stream::Stderr => {
                 std::io::stderr().write_all(&chunk.bytes)?;
                 std::io::stderr().flush()?;
-                captured_stderr.push_str(&redact::text(
-                    &String::from_utf8_lossy(&chunk.bytes),
+                append_capped(
+                    &mut captured_stderr,
+                    &mut stderr_truncated,
+                    &chunk.bytes,
+                    args.max_log_bytes,
                     redact_enabled,
-                ));
+                );
             }
         }
+    }
+    if stdout_truncated {
+        truncated_sources.push(PathBuf::from("stdout.log"));
+        eprintln!("runsift: warning: stdout exceeded --max-log-bytes and was truncated");
+    }
+    if stderr_truncated {
+        truncated_sources.push(PathBuf::from("stderr.log"));
+        eprintln!("runsift: warning: stderr exceeded --max-log-bytes and was truncated");
     }
 
     join_reader(stdout_reader)?;
@@ -160,6 +177,7 @@ pub fn run(args: RunArgs) -> Result<i32> {
         &captured_stdout,
         finished_at,
         log_profile.as_ref(),
+        args.log_format,
         &context,
     ));
     events.extend(logs::parse_events(
@@ -169,6 +187,7 @@ pub fn run(args: RunArgs) -> Result<i32> {
         &captured_stderr,
         finished_at,
         log_profile.as_ref(),
+        args.log_format,
         &context,
     ));
 
@@ -192,9 +211,18 @@ pub fn run(args: RunArgs) -> Result<i32> {
             finished_at,
             redact_enabled,
             log_profile.as_ref(),
+            args.log_format,
+            Some(args.max_log_bytes),
             &context,
         ) {
             Ok(collected) => {
+                if collected.truncated {
+                    eprintln!(
+                        "runsift: warning: {} exceeded --max-log-bytes and was truncated",
+                        collected.summary.path.display()
+                    );
+                    truncated_sources.push(collected.summary.path.clone());
+                }
                 for delta in collected.deltas {
                     let path = bundle_dir.join(&delta.artifact);
                     fs::write(&path, &delta.content)
@@ -212,6 +240,12 @@ pub fn run(args: RunArgs) -> Result<i32> {
     // parsed timestamp: every event of a run shares the same `observed_at`.
     for (index, event) in events.iter_mut().enumerate() {
         event.seq = index as u64;
+    }
+    let omitted_events = logs::limit_events(&mut events, args.max_events);
+    if omitted_events > 0 {
+        eprintln!(
+            "runsift: warning: {omitted_events} event(s) omitted by --max-events; warnings and errors were kept first"
+        );
     }
     events.sort_by(|left, right| {
         left.timestamp
@@ -317,6 +351,8 @@ pub fn run(args: RunArgs) -> Result<i32> {
         debugger_report_count: crash_evidence.debugger_reports.len(),
         log_profile: log_profile.map(|value| value.name().to_owned()),
         stale_inputs,
+        omitted_events,
+        truncated_sources,
         artifacts,
     };
     report::write_bundle(
@@ -331,6 +367,44 @@ pub fn run(args: RunArgs) -> Result<i32> {
 
     eprintln!("runsift: evidence bundle: {}", bundle_dir.display());
     Ok(exit_code)
+}
+
+/// Append redacted output up to `cap` bytes, stopping at a line boundary.
+fn append_capped(
+    target: &mut String,
+    truncated: &mut bool,
+    bytes: &[u8],
+    cap: u64,
+    redact_enabled: bool,
+) {
+    if *truncated {
+        return;
+    }
+    let text = redact::text(&String::from_utf8_lossy(bytes), redact_enabled);
+    let used = target.len() as u64;
+    if used >= cap {
+        *truncated = true;
+        return;
+    }
+    let remaining = (cap - used) as usize;
+    if text.len() <= remaining {
+        target.push_str(&text);
+        return;
+    }
+    let mut end = remaining.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    // Prefer whole lines: a partially captured line would misrepresent the
+    // evidence, so drop it unless it is the very first content we have.
+    let boundary = match slice.rfind('\n') {
+        Some(index) => index + 1,
+        None if target.is_empty() => end,
+        None => 0,
+    };
+    target.push_str(&slice[..boundary]);
+    *truncated = true;
 }
 
 /// Preserve the wrapped command's exit status, including death by signal.

@@ -51,6 +51,7 @@ fn create_bundle(label: &str) -> PathBuf {
         thread_id: Some("17".to_owned()),
         logger: Some("parser".to_owned()),
         message: "invalid record length 18 at offset 8192".to_owned(),
+        fields: Default::default(),
         evidence: EvidenceRef {
             artifact: "logs/000-application.log".to_owned(),
             source_path: "/var/log/application.log".into(),
@@ -100,6 +101,8 @@ fn create_bundle(label: &str) -> PathBuf {
         debugger_report_count: 0,
         log_profile: None,
         stale_inputs: Vec::new(),
+        omitted_events: 0,
+        truncated_sources: Vec::new(),
         artifacts: vec!["events.jsonl".to_owned(), "patterns.json".to_owned()],
     };
     write_json(&directory.join("manifest.json"), &manifest);
@@ -221,6 +224,7 @@ fn omits_lower_priority_evidence_when_the_budget_is_full() {
                 byte_end: index * 100 + 99,
                 artifact_range: None,
             },
+            fields: Default::default(),
         });
     }
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -5,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 /// Evidence bundle schema written by this version of RunSift.
 ///
-/// Version 3 added `Manifest.capture_mode`; version 4 adds `Event.seq` and
-/// `Manifest.stale_inputs`. All of them are additive, so versions 2 and 3 remain
-/// readable.
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 4;
+/// Version 3 added `Manifest.capture_mode`; version 4 added `Event.seq` and
+/// `Manifest.stale_inputs`; version 5 adds structured `Event.fields` and the
+/// collection limits `Manifest.omitted_events` / `Manifest.truncated_sources`.
+/// All of them are additive, so versions 2 through 4 remain readable.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +90,10 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logger: Option<String>,
     pub message: String,
+    /// Structured fields extracted from a JSON-lines record (or a profile), so
+    /// an agent can query them instead of re-parsing the message text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
     pub evidence: EvidenceRef,
 }
 
@@ -302,5 +308,15 @@ pub struct Manifest {
     /// Input files that were rejected because they predate this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_inputs: Vec<PathBuf>,
+    /// Events dropped because the run exceeded `--max-events`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_events: u64,
+    /// Sources that were only partially read because they exceeded `--max-log-bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_sources: Vec<PathBuf>,
     pub artifacts: Vec<String>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }

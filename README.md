@@ -18,8 +18,8 @@ and downstream AI concise, verifiable evidence of what happened.
 > [!IMPORTANT]
 > RunSift is at an early stage. Evidence schemas and command-line options may
 > change before `1.0`. The Rust library API is also experimental. RunSift
-> `0.6` writes evidence schema version `4` and diagnostic-context protocol
-> version `2`. Existing schema version `2` and `3` bundles remain readable.
+> `0.7` writes evidence schema version `5` and diagnostic-context protocol
+> version `2`. Bundles with schema version `2`, `3`, and `4` remain readable.
 
 ## Why RunSift?
 
@@ -117,6 +117,18 @@ Phase three turns that evidence into a controlled AI handoff:
 | Verifiable handoff | Records `context_sha256` and `prompt_sha256`, and writes the exact prompt that was sent |
 | Context reuse | `analyze` reuses the bundle's `ai/context.json`; `--rebuild-context` regenerates it |
 | Direct evidence lookup | `cite` prints the source bytes and text behind any evidence ID |
+
+Large logs are the normal case, not the exception. The next layer keeps the
+bundle bounded and lets an agent query it instead of pasting it into a prompt:
+
+| Capability | Current behavior |
+|---|---|
+| Bounded events | `--max-events` caps the parsed stream, keeps WARN and above first, and records `omitted_events` |
+| Bounded logs | `--max-log-bytes` caps every source at a whole line and records `truncated_sources` |
+| Structured logs | `--log-format json-lines` reads one JSON object per line into typed event fields |
+| Explicit gaps | Truncation is reported through `missing_information`, never silently absorbed |
+| MCP server | `runsift mcp` serves read-only tools over MCP stdio; nothing is executed, written, or sent to a model |
+| Code binding | Stack frames carry `file:line`, and the `code_read` / `code_grep` tools turn that into the actual source |
 
 ## Quick start
 
@@ -390,7 +402,9 @@ same downstream evidence interface:
 
 Contains deterministic capture or import metadata:
 
-- `schema_version` (currently `4`) and any skipped `stale_inputs`;
+- `schema_version` (currently `5`) and any skipped `stale_inputs`;
+- `omitted_events` and `truncated_sources`, the explicit record of what the size
+  limits removed;
 - `capture_mode` (`live` or `import`);
 - `run_id` for live evidence or `case_id` for historical evidence;
 - optional command, arguments, and exit code when a live command was captured;
@@ -430,6 +444,10 @@ Contains one structured event per line:
   }
 }
 ```
+
+Events parsed from JSON-lines add a `fields` object with the remaining scalar
+keys (request IDs, service names, batch numbers) that do not map to a first
+class field.
 
 Events are ordered by parsed timestamp, then by observation time, then by
 `seq`, the collection order. Logs without timestamps therefore stay in file
@@ -497,6 +515,28 @@ The output names the source file and byte range, then prints the original text
 sanitizer, core-dump, debugger-report, and run IDs, and `--max-chars` widens or
 narrows the window.
 
+### `mcp`: give an agent a read-only evidence surface
+
+`runsift mcp` speaks the Model Context Protocol over stdin/stdout. An agent can
+page through evidence and source instead of receiving the whole log:
+
+```bash
+runsift mcp --bundle .runsift/runs/<run_id>
+```
+
+| Tool | Purpose |
+|---|---|
+| `bundle_overview` | Compressed manifest: mode, command, exit code, sources, counts, limits |
+| `bundle_context` | Build the token-budgeted diagnostic context without writing files |
+| `evidence_cite` | Resolve one evidence ID to the exact artifact bytes |
+| `evidence_search` | Search event messages, including INFO and unknown levels |
+| `code_read` | Read source lines around a stack-frame `file:line` |
+| `code_grep` | Search source with a regular expression and return `path:line` hits |
+
+The server is read-only by construction: it never runs the wrapped command,
+never calls a model adapter, and never writes into the bundle. A failed tool
+call returns a JSON-RPC error; server misconfiguration exits `70`.
+
 ## spdlog compatibility
 
 RunSift currently uses heuristic parsing for common spdlog-style records:
@@ -512,9 +552,26 @@ For best results, include at least:
 timestamp | level | thread ID | module or logger | message
 ```
 
-Timestamps with an explicit timezone are normalized to UTC. Timestamps without
-a timezone remain in the original message; RunSift does not guess their
-timezone.
+Timestamps with an explicit timezone are normalized to UTC. Common
+timezone-less layouts (`%Y-%m-%d %H:%M:%S%.f`, `%Y-%m-%dT%H:%M:%S%.f`, and
+`%Y/%m/%d %H:%M:%S%.f`) are interpreted as UTC and marked as such; RunSift never
+guesses an unknown offset.
+
+### JSON-lines logs
+
+`--log-format json-lines` accepts services that emit one JSON object per line
+(bunyan, zap, logrus, and similar):
+
+```bash
+runsift import --log-format json-lines --output .runsift/cases/api api.log
+```
+
+`time`/`timestamp`/`ts` becomes the event timestamp, numeric `level` follows
+bunyan/syslog thresholds (60+ critical, 50 error, 40 warn, 30 info, 20 debug,
+10 trace), `msg`/`message` becomes the text, and the remaining scalar keys are
+kept under `fields` (at most 24 keys, 256 bytes each). A line that is not valid
+JSON degrades to a plain-text event instead of being dropped.
+
 
 For a project-specific format, provide a JSON profile:
 
@@ -605,10 +662,12 @@ require replacing spdlog or modifying C++ business logic.
   `.gz`, `.zip`, and `.tar.gz` inputs are not yet expanded.
 - A source file must remain stable while it is read; RunSift rejects files whose
   size or modification time changes during import.
-- Imported text is processed in memory and is not yet intended for unbounded or
-  multi-gigabyte log sets.
-- Without explicit-timezone timestamps, RunSift preserves source and byte order
-  but does not claim a reliable cross-file timeline.
+- Imported text is processed in memory. `--max-events` and `--max-log-bytes`
+  bound that memory, and anything dropped is recorded, but RunSift is not a
+  streaming log platform.
+- Offset-less timestamps are assumed to be UTC. If the producer used another
+  zone, the timeline is shifted consistently but not corrected; pass a
+  `--log-profile` with `timezone` when the format is known.
 - Rotation families are accepted as multiple files but are not yet inferred or
   reordered by filename when their records lack timestamps.
 - A shrinking file is treated as truncation or rotation and read from byte
@@ -627,15 +686,16 @@ require replacing spdlog or modifying C++ business logic.
   exact tokenizer.
 - The OpenAI adapter is deliberately small and does not implement retries,
   streaming, conversation state, or provider-specific tool calls.
-- The JSON stdout interface is available; a dedicated MCP server is not yet
-  implemented.
+- `runsift mcp` exposes the read-only tool surface. It does not symbolicate raw
+  addresses: stack frames are trusted only where the producer already emitted
+  `file:line`.
 - Windows builds, but CI and the integration tests currently assume a POSIX
   shell.
 - RunSift validates evidence IDs and response shape, but cannot prove that a
   model's interpretation is logically correct.
 - RunSift never modifies source code.
-- Collection and aggregation are primarily in-memory and are not intended for
-  unbounded log streams yet.
+- Collection and aggregation remain in-memory with hard caps. The first
+  complete release targets Linux and macOS; Windows is not part of that scope.
 
 ## Roadmap
 
@@ -660,7 +720,7 @@ require replacing spdlog or modifying C++ business logic.
 - [x] Context correlation using `run_id`, `test_id`, and `batch_id`
 - [x] More reliable log-rotation tracking
 
-### Phase three: AI context gateway — current
+### Phase three: AI context gateway
 
 - [x] Evidence selection under a token budget
 - [x] Explicit separation of facts, hypotheses, and missing information
@@ -671,9 +731,8 @@ require replacing spdlog or modifying C++ business logic.
 - [x] Recorded context and prompt provenance for every analysis
 - [x] `cite` for resolving evidence back to source bytes
 - [x] Signal-accurate exit codes and `--keep` retention control
-- [ ] Dedicated MCP server
 
-### Phase four: historical incident evidence — current
+### Phase four: historical incident evidence
 
 - [x] Complete historical log-file import
 - [x] Multi-file and recursive-directory input
@@ -685,7 +744,18 @@ require replacing spdlog or modifying C++ business logic.
 - [ ] Explicit incident anchors and time windows
 - [ ] Rotation-family inference without timestamps
 
-### Phase five: general ecosystem
+### Phase five: bounded capture and agent tools — current
+
+- [x] `--max-events` and `--max-log-bytes` with explicit `omitted_events` / `truncated_sources`
+- [x] `--log-format json-lines` as the second structured source
+- [x] `RecordSource` split from capture so a new format does not touch the collection loop
+- [x] Read-only MCP stdio server: `bundle_overview`, `bundle_context`, `evidence_cite`, `evidence_search`, `code_read`, `code_grep`
+- [x] Code binding from stack-frame `file:line` to source
+- [ ] Baseline diff against prior successful runs
+- [ ] `failure_chain` product with stall and gap detection
+- [ ] `runsift compare <before> <after>` verification loop
+
+### Phase six: general ecosystem
 
 - [ ] JUnit, pytest, and cargo test adapters
 - [ ] CI integrations

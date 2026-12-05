@@ -10,6 +10,7 @@ pub mod importer;
 pub mod inspect;
 pub mod investigate;
 pub mod logs;
+pub mod mcp;
 pub mod model;
 pub mod pattern;
 pub mod profile;

@@ -14,8 +14,8 @@ RunSift 是一个本地优先、模型无关的工程诊断上下文工具。它
 
 > [!IMPORTANT]
 > 项目目前处于早期开发阶段，证据格式和命令行参数在 `1.0` 之前可能调整。
-> Rust library API 目前也不保证稳定。RunSift `0.6` 生成的证据格式版本为 `4`，
-> 诊断上下文协议版本为 `2`，并继续读取旧的 schema v2/v3 证据包。
+> Rust library API 目前也不保证稳定。RunSift `0.7` 生成的证据格式版本为 `5`，
+> 诊断上下文协议版本为 `2`，并继续读取 schema v2/v3/v4 证据包。
 
 ## 为什么需要 RunSift
 
@@ -113,6 +113,18 @@ CTest / 可执行程序
 | 可验证交接 | 记录 `context_sha256`、`prompt_sha256`，并落盘实际发送的 prompt |
 | 上下文复用 | `analyze` 复用诊断包中的 `ai/context.json`，`--rebuild-context` 才会重新生成 |
 | 直接取证 | `cite` 将任意证据 ID 还原为原始字节和文本 |
+
+日志量大是常态，不是例外。下一层把诊断包的大小变成显式契约，并让 Agent 按需查询，
+而不是把整份日志塞进 prompt：
+
+| 能力 | 当前行为 |
+|---|---|
+| 事件上限 | `--max-events` 限制解析后的事件数，优先保留 WARN 及以上，并记录 `omitted_events` |
+| 日志上限 | `--max-log-bytes` 以整行为界限制每个来源，并记录 `truncated_sources` |
+| 结构化日志 | `--log-format json-lines` 把每行一个 JSON 对象解析为类型化事件字段 |
+| 显式缺口 | 截断会进入 `missing_information`，不会被静默吞掉 |
+| MCP 服务 | `runsift mcp` 通过 MCP stdio 提供只读工具；不执行命令、不写文件、不调用模型 |
+| 代码绑定 | 栈帧带 `file:line`，`code_read` / `code_grep` 工具把它变成真实源码 |
 
 ## 快速开始
 
@@ -413,7 +425,8 @@ runsift analyze .runsift/runs/<run_id> openai \
 
 记录本次采集或导入的确定性元数据：
 
-- `schema_version`（当前为 `4`）以及被跳过的 `stale_inputs`；
+- `schema_version`（当前为 `5`）以及被跳过的 `stale_inputs`；
+- `omitted_events` 与 `truncated_sources`，显式记录大小上限丢弃了什么；
 - `capture_mode`（`live` 或 `import`）；
 - 实时证据使用 `run_id`，历史证据使用 `case_id`；
 - 实时采集存在时记录命令、参数和退出码；
@@ -453,6 +466,9 @@ runsift analyze .runsift/runs/<run_id> openai \
   }
 }
 ```
+
+从 JSON-lines 解析的事件会多一个 `fields` 对象，保存无法映射到一等字段的其余
+标量键（请求 ID、服务名、批次号等）。
 
 事件按解析出的时间、观察时间、`seq`（采集顺序）依次排序。没有时间戳的日志
 因此保持文件里的原始顺序，而不会退化成按事件 ID 哈希排序。
@@ -512,6 +528,27 @@ runsift cite .runsift/runs/<run_id> evt_3adf68923eead391 --json
 事件、模式、测试用例、Sanitizer、core dump、调试器报告和 run ID 都可以解析，
 `--max-chars` 用于放大或缩小输出窗口。
 
+### `mcp`：给 Agent 一个只读的证据面
+
+`runsift mcp` 通过 stdin/stdout 提供 Model Context Protocol 服务。Agent 可以
+按需翻证据和源码，而不是一次性拿到整份日志：
+
+```bash
+runsift mcp --bundle .runsift/runs/<run_id>
+```
+
+| 工具 | 用途 |
+|---|---|
+| `bundle_overview` | 精简 manifest：采集模式、命令、退出码、来源、计数、上限 |
+| `bundle_context` | 不落盘地生成带 token 预算的诊断上下文 |
+| `evidence_cite` | 把单个证据 ID 还原成 artifact 原始字节 |
+| `evidence_search` | 搜索事件文本，包括 INFO 和未知级别 |
+| `code_read` | 读取栈帧 `file:line` 附近的源码行 |
+| `code_grep` | 用正则搜索源码，返回 `path:line` 命中 |
+
+服务在结构上就是只读的：不重跑被包裹的命令、不调用模型适配器、不往诊断包里写
+任何东西。工具调用失败返回 JSON-RPC 错误；服务自身出错以 `70` 退出。
+
 ## spdlog 格式
 
 RunSift 当前使用启发式解析，支持常见的 spdlog 风格：
@@ -527,8 +564,23 @@ RunSift 当前使用启发式解析，支持常见的 spdlog 风格：
 时间 | 级别 | 线程 ID | 模块或 logger | 消息
 ```
 
-带显式时区的时间会统一转换为 UTC。没有时区的时间仍保留在原始消息中，但当前不会
-猜测它属于哪个时区。
+带显式时区的时间会统一转换为 UTC。常见的无时区写法（`%Y-%m-%d %H:%M:%S%.f`、
+`%Y-%m-%dT%H:%M:%S%.f`、`%Y/%m/%d %H:%M:%S%.f`）按 UTC 解析并明确标注；RunSift
+不会猜测未知偏移。
+
+### JSON-lines 日志
+
+`--log-format json-lines` 接受每行一个 JSON 对象的服务日志（bunyan、zap、logrus
+等）：
+
+```bash
+runsift import --log-format json-lines --output .runsift/cases/api api.log
+```
+
+`time`/`timestamp`/`ts` 作为事件时间，数字 `level` 按 bunyan/syslog 阈值换算
+（60+ critical、50 error、40 warn、30 info、20 debug、10 trace），
+`msg`/`message` 作为正文，其余标量键进入 `fields`（最多 24 个，每个 256 字节）。
+不是合法 JSON 的行会降级为纯文本事件，不会被丢弃。
 
 项目自定义格式可以通过 JSON profile 配置：
 
@@ -610,9 +662,10 @@ spdlog。
 - 历史导入目前接受普通文件和目录，尚不自动展开 `.gz`、`.zip`、`.tar.gz`；
 - 来源文件在读取期间必须保持稳定；如果大小或修改时间发生变化，RunSift 会拒绝本次
   导入；
-- 导入文本当前在内存中处理，暂不适合无边界或数 GB 级日志集合；
-- 没有显式时区时间戳时，RunSift 保留来源和字节顺序，但不声称建立了可靠的跨文件
-  时间线；
+- 导入文本在内存中处理；`--max-events` 与 `--max-log-bytes` 给内存设了硬上限，
+  被丢弃的内容都会记录，但 RunSift 不是流式日志平台；
+- 无时区时间戳按 UTC 处理；如果生产者用的是其他时区，时间线会整体偏移而不被纠正，
+  已知格式时请通过 `--log-profile` 提供 `timezone`；
 - 轮转日志可以作为多个文件导入，但记录无时间戳时暂不根据文件名推断并重排顺序；
 - 文件变小会被视为截断或轮转，并从当前文件开头读取；
 - rename 方式的轮转恢复在类 Unix 系统依赖文件身份，只扫描被监控日志所在的直接目录；
@@ -623,11 +676,13 @@ spdlog。
 - 不复制完整源码或 Git diff；
 - Token 数量是与厂商无关的确定性估算，不是具体模型 tokenizer 的精确结果；
 - OpenAI 适配器保持精简，暂不支持重试、流式响应、对话状态或厂商特定工具调用；
-- 已提供 JSON stdout 工具接口，尚未实现独立 MCP Server；
-- Windows 可以构建，但 CI 与集成测试目前假设存在 POSIX shell；
+- `runsift mcp` 提供只读工具面，但不做裸地址符号化：只有生产者已经给出
+  `file:line` 的栈帧才可信；
+- Windows 可以构建，但 CI 与集成测试假设 POSIX shell；第一个完整版本的目标平台是
+  Linux 与 macOS；
 - RunSift 能校验证据 ID 和响应格式，但不能证明模型解释在逻辑上一定正确；
 - RunSift 不会修改源码；
-- 当前采集和聚合主要在内存完成，不适合无边界的超大日志输入。
+- 采集和聚合仍在内存完成，只是有了硬上限。
 
 ## 路线图
 
@@ -652,7 +707,7 @@ spdlog。
 - [x] `run_id`、`test_id`、`batch_id` 等上下文关联
 - [x] 更可靠的日志轮转跟踪
 
-### 阶段三：AI 中转层（当前）
+### 阶段三：AI 中转层
 
 - [x] 面向 token 预算的证据选择
 - [x] 明确区分事实、推断和缺失信息
@@ -663,9 +718,8 @@ spdlog。
 - [x] 每次分析记录上下文与 prompt 溯源信息
 - [x] `cite` 将证据还原为原始字节
 - [x] 信号准确的退出码与 `--keep` 保留策略
-- [ ] 独立 MCP Server
 
-### 阶段四：历史问题证据（当前）
+### 阶段四：历史问题证据
 
 - [x] 完整历史日志文件导入
 - [x] 多文件和递归目录输入
@@ -677,7 +731,18 @@ spdlog。
 - [ ] 显式问题锚点和时间窗口
 - [ ] 无时间戳轮转文件族推断
 
-### 阶段五：通用生态
+### 阶段五：有界采集与 Agent 工具（当前）
+
+- [x] `--max-events` 与 `--max-log-bytes`，并显式记录 `omitted_events` / `truncated_sources`
+- [x] `--log-format json-lines` 作为第二种结构化来源
+- [x] `RecordSource` 与采集循环解耦：接新格不改采集代码
+- [x] 只读 MCP stdio 服务：`bundle_overview`、`bundle_context`、`evidence_cite`、`evidence_search`、`code_read`、`code_grep`
+- [x] 从栈帧 `file:line` 绑定到源码
+- [ ] 以历史成功运行为基线的 diff
+- [ ] `failure_chain` 产物，含停滞与空洞检测
+- [ ] `runsift compare <before> <after>` 验证闭环
+
+### 阶段六：通用生态
 
 - [ ] JUnit、pytest、cargo test 等适配器
 - [ ] CI 集成

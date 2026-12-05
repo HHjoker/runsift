@@ -53,7 +53,7 @@ SUMMARY: AddressSanitizer: heap-use-after-free
 
     let bundle = output_dir.join("field_4821");
     let manifest = read_json(&bundle.join("manifest.json"));
-    assert_eq!(manifest["schema_version"], 4);
+    assert_eq!(manifest["schema_version"], 5);
     assert_eq!(manifest["capture_mode"], "import");
     assert_eq!(manifest["case_id"], "field_4821");
     assert!(manifest.get("command").is_none());

@@ -110,6 +110,7 @@ fn build_bundle(
         .transpose()?;
     let mut events = Vec::new();
     let mut sources = Vec::new();
+    let mut truncated_sources: Vec<PathBuf> = Vec::new();
     let mut all_diagnostics = Vec::new();
     let mut artifacts = vec![
         "manifest.json".to_owned(),
@@ -129,8 +130,17 @@ fn build_bundle(
             started_at,
             redact_enabled,
             profile.as_ref(),
+            args.log_format,
+            Some(args.max_log_bytes),
             &context,
         )?;
+        if imported.truncated {
+            eprintln!(
+                "runsift: warning: {} exceeded --max-log-bytes and was truncated",
+                path.display()
+            );
+            truncated_sources.push(path.clone());
+        }
         all_diagnostics.extend(diagnostics::parse(
             &imported.raw_content,
             path,
@@ -147,6 +157,12 @@ fn build_bundle(
 
     for (index, event) in events.iter_mut().enumerate() {
         event.seq = index as u64;
+    }
+    let omitted_events = logs::limit_events(&mut events, args.max_events);
+    if omitted_events > 0 {
+        eprintln!(
+            "runsift: warning: {omitted_events} event(s) omitted by --max-events; warnings and errors were kept first"
+        );
     }
     events.sort_by(|left, right| {
         left.timestamp
@@ -217,6 +233,8 @@ fn build_bundle(
         debugger_report_count: crash_evidence.debugger_reports.len(),
         log_profile: profile.map(|value| value.name().to_owned()),
         stale_inputs: Vec::new(),
+        omitted_events,
+        truncated_sources,
         artifacts,
     };
     report::write_bundle(

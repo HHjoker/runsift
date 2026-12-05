@@ -771,6 +771,20 @@ fn base_missing_information(bundle: &EvidenceBundle) -> Vec<MissingInformation> 
             "A failure may be attributed to a test result that this run did not produce",
         ));
     }
+    if bundle.manifest.omitted_events > 0 {
+        items.push(missing(
+            "truncated_events",
+            "The event stream exceeded --max-events and was capped",
+            "Rare events outside the retained severity-first window are absent from the evidence",
+        ));
+    }
+    if !bundle.manifest.truncated_sources.is_empty() {
+        items.push(missing(
+            "truncated_logs",
+            "At least one log source exceeded --max-log-bytes and was truncated",
+            "Evidence after the truncation point is absent, so a later failure cause may be invisible",
+        ));
+    }
     if bundle
         .manifest
         .sources

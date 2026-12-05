@@ -2,7 +2,7 @@
 
 `runsift.diagnostic-context` version `2` is the stable handoff for both live
 captures and historical incident imports. It is generated from evidence schema
-versions `2` through `4`; new RunSift `0.6` bundles use schema version `4`.
+versions `2` through `5`; new RunSift `0.7` bundles use schema version `5`.
 
 ## Invariants
 
@@ -33,7 +33,7 @@ versions `2` through `4`; new RunSift `0.6` bundles use schema version `4`.
   "generated_at": "2026-08-02T10:10:00Z",
   "source": {
     "bundle": ".runsift/cases/field-4821",
-    "evidence_schema_version": 4,
+    "evidence_schema_version": 5,
     "correlation_id": "field-4821",
     "run_id": null,
     "capture_mode": "import",

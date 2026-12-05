@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use runsift::cli::{Cli, Command};
-use runsift::{ai, capture, cite, importer, inspect};
+use runsift::{ai, capture, cite, importer, inspect, mcp};
 
 fn main() {
     match try_main() {
@@ -29,5 +29,6 @@ fn try_main() -> Result<i32> {
         Command::Context(args) => ai::context_command(args),
         Command::Analyze(args) => ai::analyze_command(args),
         Command::Cite(args) => cite::command(args),
+        Command::Mcp(args) => mcp::run(args),
     }
 }

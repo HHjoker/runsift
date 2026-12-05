@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
+use crate::cli::LogFormat;
 use crate::model::{
     CorrelationContext, Event, EvidenceRef, Severity, SourceSegment, SourceSummary,
 };
@@ -59,12 +61,14 @@ pub struct Delta {
     pub content: String,
     pub events: Vec<Event>,
     original_bytes: u64,
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
 pub struct CollectedSource {
     pub deltas: Vec<Delta>,
     pub summary: SourceSummary,
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
@@ -73,6 +77,104 @@ pub struct ImportedLog {
     pub raw_content: String,
     pub events: Vec<Event>,
     pub summary: SourceSummary,
+    pub truncated: bool,
+}
+
+/// A record boundary inside one captured or imported byte buffer.
+///
+/// `start` and `end` are byte offsets into the buffer, not into the file, so a
+/// source that only read a prefix still produces offsets relative to that
+/// prefix. This is the only thing a format implementation has to provide; the
+/// rest of the pipeline is format-agnostic.
+#[derive(Debug)]
+pub struct RawRecord {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Splits a byte buffer into candidate log records.
+///
+/// Implementations are cheap and stateless so that adding a format means
+/// adding a source, not touching the event, pattern, or evidence pipeline.
+pub trait RecordSource {
+    fn split(&self, content: &[u8]) -> Vec<RawRecord>;
+}
+
+/// Text logs: one record starts at a timestamp, a severity token, or a line
+/// that is not a continuation of the previous record.
+pub struct TextSource<'a> {
+    pub profile: Option<&'a LogProfile>,
+}
+
+impl RecordSource for TextSource<'_> {
+    fn split(&self, content: &[u8]) -> Vec<RawRecord> {
+        let mut records = Vec::new();
+        let mut current: Option<RawRecord> = None;
+        let mut offset = 0;
+
+        for line in content.split_inclusive(|byte| *byte == b'\n') {
+            let line_start = offset;
+            offset += line.len();
+            let line_end = offset;
+            let line = String::from_utf8_lossy(line);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            let starts_record = self
+                .profile
+                .and_then(|value| value.captures(trimmed))
+                .is_some()
+                || TIMESTAMP.is_match(trimmed)
+                || SEVERITY.is_match(trimmed)
+                || current.is_none()
+                || !is_continuation(trimmed);
+
+            if starts_record {
+                if let Some(record) = current.take() {
+                    records.push(record);
+                }
+                current = Some(RawRecord {
+                    start: line_start,
+                    end: line_end,
+                    text: trimmed.to_owned(),
+                });
+            } else if let Some(record) = current.as_mut() {
+                record.end = line_end;
+                record.text.push('\n');
+                record.text.push_str(trimmed);
+            }
+        }
+
+        if let Some(record) = current {
+            records.push(record);
+        }
+        records
+    }
+}
+
+/// Structured logs: every non-empty line is one JSON object.
+pub struct JsonLinesSource;
+
+impl RecordSource for JsonLinesSource {
+    fn split(&self, content: &[u8]) -> Vec<RawRecord> {
+        let mut records = Vec::new();
+        let mut offset = 0;
+        for line in content.split_inclusive(|byte| *byte == b'\n') {
+            let start = offset;
+            offset += line.len();
+            let text = String::from_utf8_lossy(line)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            if text.trim().is_empty() {
+                continue;
+            }
+            records.push(RawRecord {
+                start,
+                end: offset,
+                text,
+            });
+        }
+        records
+    }
 }
 
 pub fn snapshot(path: PathBuf) -> Snapshot {
@@ -84,12 +186,15 @@ pub fn snapshot(path: PathBuf) -> Snapshot {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn collect(
     snapshot: Snapshot,
     artifact_prefix: &str,
     observed_at: DateTime<Utc>,
     redact_enabled: bool,
     profile: Option<&LogProfile>,
+    format: LogFormat,
+    max_bytes: Option<u64>,
     context: &CorrelationContext,
 ) -> Result<CollectedSource> {
     let current_metadata = snapshot.path.metadata().ok();
@@ -137,6 +242,7 @@ pub fn collect(
     let mut deltas = Vec::with_capacity(requests.len());
     let mut segments = Vec::with_capacity(requests.len());
     let mut collected_bytes = 0_u64;
+    let mut truncated = false;
     for (index, (path, start)) in requests.into_iter().enumerate() {
         let artifact = segment_artifact(artifact_prefix, index, &path, multiple);
         let delta = read_delta(
@@ -146,8 +252,11 @@ pub fn collect(
             observed_at,
             redact_enabled,
             profile,
+            format,
+            max_bytes,
             context,
         )?;
+        truncated |= delta.truncated;
         let byte_end = start + delta.original_bytes;
         collected_bytes += delta.original_bytes;
         segments.push(SourceSegment {
@@ -161,6 +270,7 @@ pub fn collect(
 
     Ok(CollectedSource {
         deltas,
+        truncated,
         summary: SourceSummary {
             path: snapshot.path,
             initial_size: snapshot.initial_size,
@@ -178,19 +288,21 @@ pub fn collect(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn import_file(
     path: &Path,
     artifact: String,
     imported_at: DateTime<Utc>,
     redact_enabled: bool,
     profile: Option<&LogProfile>,
+    format: LogFormat,
+    max_bytes: Option<u64>,
     context: &CorrelationContext,
 ) -> Result<ImportedLog> {
     let before = path
         .metadata()
         .with_context(|| format!("failed to inspect historical log {}", path.display()))?;
-    let bytes = fs::read(path)
-        .with_context(|| format!("failed to read historical log {}", path.display()))?;
+    let (bytes, truncated) = read_capped(path, 0, max_bytes)?;
     let after = path
         .metadata()
         .with_context(|| format!("failed to inspect historical log {}", path.display()))?;
@@ -205,6 +317,7 @@ pub fn import_file(
         observed_at: imported_at,
         redact_enabled,
         profile,
+        format,
         context,
     };
     let mut events = parse_event_bytes(path, &artifact, 0, &bytes, &options);
@@ -212,7 +325,8 @@ pub fn import_file(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let size = bytes.len() as u64;
+    let size = before.len();
+    let collected = bytes.len() as u64;
     let content = if redact_enabled {
         let content = redact::text(&raw_content, true).into_bytes();
         map_artifact_ranges(&bytes, &content, &mut events);
@@ -229,11 +343,12 @@ pub fn import_file(
         content,
         raw_content,
         events,
+        truncated,
         summary: SourceSummary {
             path: path.to_path_buf(),
             initial_size: size,
             final_size: size,
-            collected_bytes: size,
+            collected_bytes: collected,
             reset_detected: false,
             rotation_detected: false,
             rotation_recovered: false,
@@ -282,6 +397,7 @@ fn map_artifact_ranges(original: &[u8], artifact: &[u8], events: &mut [Event]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn parse_events(
     source_path: &Path,
     artifact: &str,
@@ -289,12 +405,14 @@ pub fn parse_events(
     content: &str,
     observed_at: DateTime<Utc>,
     profile: Option<&LogProfile>,
+    format: LogFormat,
     context: &CorrelationContext,
 ) -> Vec<Event> {
     let options = ParseOptions {
         observed_at,
         redact_enabled: false,
         profile,
+        format,
         context,
     };
     parse_event_bytes(
@@ -306,6 +424,46 @@ pub fn parse_events(
     )
 }
 
+/// Keep at most `cap` events.
+///
+/// Warnings, errors, and critical events are kept first because they are the
+/// evidence a diagnostic conclusion depends on; the remaining budget goes to
+/// the most recent events, where crash output lives. Returns the number of
+/// events that were dropped.
+pub fn limit_events(events: &mut Vec<Event>, cap: usize) -> u64 {
+    if events.len() <= cap {
+        return 0;
+    }
+    let total = events.len();
+    let mut keep = vec![false; total];
+    let mut kept = 0;
+    for (index, event) in events.iter().enumerate() {
+        if kept == cap {
+            break;
+        }
+        if event.severity.priority() >= 4 {
+            keep[index] = true;
+            kept += 1;
+        }
+    }
+    for index in (0..total).rev() {
+        if kept == cap {
+            break;
+        }
+        if !keep[index] {
+            keep[index] = true;
+            kept += 1;
+        }
+    }
+    let mut index = 0;
+    events.retain(|_| {
+        let selected = keep[index];
+        index += 1;
+        selected
+    });
+    (total - kept) as u64
+}
+
 pub fn is_key_message(message: &str) -> bool {
     KEY_SIGNAL.is_match(message)
 }
@@ -314,6 +472,7 @@ struct ParseOptions<'a> {
     observed_at: DateTime<Utc>,
     redact_enabled: bool,
     profile: Option<&'a LogProfile>,
+    format: LogFormat,
     context: &'a CorrelationContext,
 }
 
@@ -324,52 +483,32 @@ fn parse_event_bytes(
     content: &[u8],
     options: &ParseOptions<'_>,
 ) -> Vec<Event> {
-    let mut records = Vec::<(usize, usize, String)>::new();
-    let mut current: Option<(usize, usize, String)> = None;
-    let mut offset = 0;
-
-    for line in content.split_inclusive(|byte| *byte == b'\n') {
-        let line_start = offset;
-        offset += line.len();
-        let line_end = offset;
-        let line = String::from_utf8_lossy(line);
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let starts_record = options
-            .profile
-            .and_then(|value| value.captures(trimmed))
-            .is_some()
-            || TIMESTAMP.is_match(trimmed)
-            || SEVERITY.is_match(trimmed)
-            || current.is_none()
-            || !is_continuation(trimmed);
-
-        if starts_record {
-            if let Some(record) = current.take() {
-                records.push(record);
-            }
-            current = Some((line_start, line_end, trimmed.to_owned()));
-        } else if let Some((_, end, message)) = current.as_mut() {
-            *end = line_end;
-            message.push('\n');
-            message.push_str(trimmed);
+    let records = match options.format {
+        LogFormat::Text => TextSource {
+            profile: options.profile,
         }
-    }
-
-    if let Some(record) = current {
-        records.push(record);
-    }
+        .split(content),
+        LogFormat::JsonLines => JsonLinesSource.split(content),
+    };
 
     records
         .into_iter()
-        .filter(|(_, _, message)| !message.trim().is_empty())
-        .map(|(start, end, raw_message)| {
-            let fields = options
-                .profile
-                .and_then(|value| profile_fields(value, &raw_message))
-                .unwrap_or_else(|| default_fields(&raw_message));
+        .filter(|record| !record.text.trim().is_empty())
+        .map(|record| {
+            let fields = match options.format {
+                LogFormat::Text => options
+                    .profile
+                    .and_then(|value| profile_fields(value, &record.text))
+                    .unwrap_or_else(|| default_fields(&record.text)),
+                // A line that is not JSON must still become an event: falling
+                // back to text parsing keeps mixed streams diagnosable.
+                LogFormat::JsonLines => {
+                    json_fields(&record.text).unwrap_or_else(|| default_fields(&record.text))
+                }
+            };
             let message = redact::text(&fields.message, options.redact_enabled);
-            let absolute_start = base_offset + start as u64;
-            let absolute_end = base_offset + end as u64;
+            let absolute_start = base_offset + record.start as u64;
+            let absolute_end = base_offset + record.end as u64;
             let event_id = stable_id(
                 "evt",
                 &format!(
@@ -389,6 +528,7 @@ fn parse_event_bytes(
                 thread_id: fields.thread_id,
                 logger: fields.logger,
                 message,
+                fields: fields.fields,
                 evidence: EvidenceRef {
                     artifact: artifact.to_owned(),
                     source_path: source_path.to_owned(),
@@ -407,6 +547,7 @@ struct EventFields {
     thread_id: Option<String>,
     logger: Option<String>,
     message: String,
+    fields: BTreeMap<String, String>,
 }
 
 fn profile_fields(profile: &LogProfile, raw_message: &str) -> Option<EventFields> {
@@ -432,6 +573,7 @@ fn profile_fields(profile: &LogProfile, raw_message: &str) -> Option<EventFields
             .name("logger")
             .map(|value| value.as_str().to_owned()),
         message,
+        fields: BTreeMap::new(),
     })
 }
 
@@ -445,9 +587,175 @@ fn default_fields(raw_message: &str) -> EventFields {
             .map(|value| value.as_str().to_owned()),
         logger: None,
         message: raw_message.to_owned(),
+        fields: BTreeMap::new(),
     }
 }
 
+/// Structured (JSON-lines) records: pull the well-known keys out and keep the
+/// rest as queryable fields.
+fn json_fields(raw_message: &str) -> Option<EventFields> {
+    let value: serde_json::Value = serde_json::from_str(raw_message).ok()?;
+    let object = value.as_object()?;
+    let text = |key: &str| -> Option<String> {
+        match object.get(key)? {
+            serde_json::Value::String(value) => Some(value.clone()),
+            serde_json::Value::Number(value) => Some(value.to_string()),
+            serde_json::Value::Bool(value) => Some(value.to_string()),
+            _ => None,
+        }
+    };
+    let lookup = |keys: &[&str]| keys.iter().find_map(|key| text(key));
+
+    let message = lookup(&["message", "msg", "event", "text", "log"])
+        .unwrap_or_else(|| raw_message.to_owned());
+    let timestamp = TIMESTAMP_KEYS
+        .iter()
+        .find_map(|key| object.get(*key).and_then(parse_json_timestamp));
+    let severity = SEVERITY_KEYS
+        .iter()
+        .find_map(|key| object.get(*key).and_then(parse_json_severity))
+        .unwrap_or(Severity::Unknown);
+    let thread_id = lookup(THREAD_KEYS);
+    let logger = lookup(LOGGER_KEYS);
+
+    let mut fields = BTreeMap::new();
+    for (key, value) in object {
+        if STRUCTURED_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let rendered = match value {
+            serde_json::Value::String(value) => value.clone(),
+            serde_json::Value::Number(value) => value.to_string(),
+            serde_json::Value::Bool(value) => value.to_string(),
+            serde_json::Value::Null => continue,
+            other => serde_json::to_string(other).ok()?,
+        };
+        if rendered.len() <= 256 {
+            fields.insert(key.clone(), rendered);
+        }
+        if fields.len() >= 24 {
+            break;
+        }
+    }
+
+    Some(EventFields {
+        timestamp,
+        severity,
+        thread_id,
+        logger,
+        message,
+        fields,
+    })
+}
+
+const TIMESTAMP_KEYS: &[&str] = &["timestamp", "time", "ts", "@timestamp", "datetime", "date"];
+const SEVERITY_KEYS: &[&str] = &[
+    "level",
+    "severity",
+    "lvl",
+    "loglevel",
+    "log_level",
+    "priority",
+];
+const THREAD_KEYS: &[&str] = &["thread", "thread_id", "tid", "thread_name"];
+const LOGGER_KEYS: &[&str] = &["logger", "name", "module", "target", "component"];
+const STRUCTURED_KEYS: &[&str] = &[
+    "message",
+    "msg",
+    "event",
+    "text",
+    "log",
+    "timestamp",
+    "time",
+    "ts",
+    "@timestamp",
+    "datetime",
+    "date",
+    "level",
+    "severity",
+    "lvl",
+    "loglevel",
+    "log_level",
+    "priority",
+    "thread",
+    "thread_id",
+    "tid",
+    "thread_name",
+    "logger",
+    "name",
+    "module",
+    "target",
+    "component",
+];
+
+fn parse_json_severity(value: &serde_json::Value) -> Option<Severity> {
+    match value {
+        serde_json::Value::String(value) => {
+            let severity = parse_severity(value);
+            (severity != Severity::Unknown).then_some(severity)
+        }
+        // Bunyan and syslog style numeric levels.
+        serde_json::Value::Number(number) => {
+            let level = number.as_i64()?;
+            let severity = match level {
+                60..=i64::MAX => Severity::Critical,
+                50..=59 => Severity::Error,
+                40..=49 => Severity::Warn,
+                30..=39 => Severity::Info,
+                20..=29 => Severity::Debug,
+                10..=19 => Severity::Trace,
+                _ => return None,
+            };
+            Some(severity)
+        }
+        _ => None,
+    }
+}
+
+fn parse_json_timestamp(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    match value {
+        serde_json::Value::String(text) => parse_text_timestamp(text),
+        serde_json::Value::Number(number) => {
+            if let Some(raw) = number.as_i64() {
+                let (seconds, nanos) = if raw >= 1_000_000_000_000_000_000 {
+                    (raw / 1_000_000_000, (raw % 1_000_000_000) as u32)
+                } else if raw >= 1_000_000_000_000_000 {
+                    (raw / 1_000_000, ((raw % 1_000_000) * 1_000) as u32)
+                } else if raw >= 100_000_000_000 {
+                    (raw / 1_000, ((raw % 1_000) * 1_000_000) as u32)
+                } else {
+                    (raw, 0)
+                };
+                return DateTime::from_timestamp(seconds, nanos);
+            }
+            let seconds = number.as_f64()?;
+            let whole = seconds.floor();
+            let nanos = ((seconds - whole) * 1_000_000_000.0).round() as u32;
+            DateTime::from_timestamp(whole as i64, nanos)
+        }
+        _ => None,
+    }
+}
+
+/// RFC 3339 first, then the common "no offset" layouts. A timestamp without a
+/// zone is read as UTC so that ordering stays correct within a run.
+fn parse_text_timestamp(text: &str) -> Option<DateTime<Utc>> {
+    if let Ok(value) = DateTime::parse_from_rfc3339(text) {
+        return Some(value.with_timezone(&Utc));
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y/%m/%d %H:%M:%S%.f",
+    ] {
+        if let Ok(value) = chrono::NaiveDateTime::parse_from_str(text, format) {
+            return Some(value.and_utc());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_delta(
     path: &Path,
     artifact: String,
@@ -455,19 +763,18 @@ fn read_delta(
     observed_at: DateTime<Utc>,
     redact_enabled: bool,
     profile: Option<&LogProfile>,
+    format: LogFormat,
+    max_bytes: Option<u64>,
     context: &CorrelationContext,
 ) -> Result<Delta> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open log {}", path.display()))?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let (bytes, truncated) = read_capped(path, start, max_bytes)?;
     let raw = String::from_utf8_lossy(&bytes);
     let content = redact::text(&raw, redact_enabled);
     let options = ParseOptions {
         observed_at,
         redact_enabled,
         profile,
+        format,
         context,
     };
     let events = parse_event_bytes(path, &artifact, start, &bytes, &options);
@@ -476,7 +783,39 @@ fn read_delta(
         content,
         events,
         original_bytes: bytes.len() as u64,
+        truncated,
     })
+}
+
+/// Read at most `max_bytes` starting at `start`.
+///
+/// A capped read stops at the last complete line so a truncated buffer never
+/// produces a half record whose byte range looks valid.
+fn read_capped(path: &Path, start: u64, max_bytes: Option<u64>) -> Result<(Vec<u8>, bool)> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open log {}", path.display()))?;
+    file.seek(SeekFrom::Start(start))?;
+    let total = file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(start);
+    let remaining = total.saturating_sub(start);
+    let truncated = max_bytes.is_some_and(|cap| remaining > cap);
+    let mut bytes = Vec::new();
+    match max_bytes {
+        Some(cap) => {
+            file.take(cap).read_to_end(&mut bytes)?;
+        }
+        None => {
+            file.read_to_end(&mut bytes)?;
+        }
+    }
+    if truncated {
+        if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            bytes.truncate(end + 1);
+        }
+    }
+    Ok((bytes, truncated))
 }
 
 fn segment_artifact(prefix: &str, index: usize, path: &Path, multiple: bool) -> String {
@@ -547,11 +886,14 @@ fn extract_timestamp(message: &str) -> Option<DateTime<Utc>> {
         .captures(message)?
         .name("value")?
         .as_str()
-        .replace(' ', "T");
+        .to_owned();
 
-    DateTime::parse_from_rfc3339(&value)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(&value.replace(' ', "T")) {
+        return Some(timestamp.with_timezone(&Utc));
+    }
+    // Logs that print local time without an offset are common; reading them as
+    // UTC keeps ordering intact even though the absolute label is approximate.
+    parse_text_timestamp(&value)
 }
 
 fn extract_severity(message: &str) -> Severity {

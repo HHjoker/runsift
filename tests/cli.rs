@@ -360,3 +360,92 @@ const JUNIT_REPORT: &str = "<?xml version=\"1.0\"?>
   </testsuite>
 </testsuites>
 ";
+
+fn read_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn max_events_keeps_failures_and_records_the_dropped_count() {
+    let directory = support::temp_directory("max-events");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_capped",
+        "--max-events",
+        "2",
+        "--",
+        "sh",
+        "-c",
+        "printf 'info one\\nwarning two\\nerror three\\ninfo four\\n'",
+    ]);
+
+    assert!(output.status.success());
+    assert!(text(&output).contains("omitted by --max-events"));
+    let manifest = read_json(&directory.join("run_capped/manifest.json"));
+    assert_eq!(manifest["event_count"], 2);
+    assert_eq!(manifest["omitted_events"], 2);
+    let events = fs::read_to_string(directory.join("run_capped/events.jsonl")).unwrap();
+    assert!(events.contains("error three"));
+    assert_eq!(events.lines().count(), 2);
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn max_log_bytes_truncates_a_source_and_records_it_in_the_manifest() {
+    let directory = support::temp_directory("max-log-bytes");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_truncated",
+        "--max-log-bytes",
+        "60",
+        "--",
+        "sh",
+        "-c",
+        "printf 'line one is long enough to matter\\nline two is also long enough\\nline three follows\\n'",
+    ]);
+
+    assert!(output.status.success());
+    assert!(text(&output).contains("exceeded --max-log-bytes"));
+    let manifest = read_json(&directory.join("run_truncated/manifest.json"));
+    assert_eq!(manifest["truncated_sources"][0], "stdout.log");
+    let stdout_log = fs::read_to_string(directory.join("run_truncated/stdout.log")).unwrap();
+    assert!(stdout_log.len() <= 60);
+    assert!(stdout_log.ends_with('\n'));
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn json_lines_output_is_parsed_into_structured_events() {
+    let directory = support::temp_directory("json-lines");
+    let output = runsift(&[
+        "run",
+        "--output",
+        directory.to_str().unwrap(),
+        "--run-id",
+        "run_json",
+        "--log-format",
+        "json-lines",
+        "--",
+        "sh",
+        "-c",
+        r#"printf '{"time":"2026-08-02T10:00:00.100Z","level":50,"msg":"record length 18 is invalid","thread":17}\n{"time":"2026-08-02T10:00:00.200Z","level":30,"msg":"done"}\n'"#,
+    ]);
+
+    assert!(output.status.success());
+    let events = fs::read_to_string(directory.join("run_json/events.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+    assert_eq!(first["severity"], "error");
+    assert_eq!(first["thread_id"], "17");
+    assert_eq!(first["message"], "record length 18 is invalid");
+    assert_eq!(first["timestamp"], "2026-08-02T10:00:00.100Z");
+
+    let _ = fs::remove_dir_all(directory);
+}

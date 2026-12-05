@@ -9,8 +9,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     version,
     arg_required_else_help = true,
     about = "Turn live runs or historical logs into traceable diagnostic context",
-    long_about = "RunSift captures a program or test run, or imports complete historical logs when a problem cannot be reproduced. It extracts high-signal events into a compact local evidence bundle for developers, CI tools, and AI analysis.\n\n`run`, `import`, `context`, and `cite` stay local. Only the explicit `analyze` command invokes the model adapter you select. RunSift validates that model findings cite evidence from the generated context and never modifies source code or imported logs.",
-    after_help = "QUICK START:\n  runsift run -- ./build/unit_tests\n  runsift import --case-id field-4821 /var/log/app.log\n  runsift context .runsift/cases/field-4821 --token-budget 8000\n  runsift cite .runsift/cases/field-4821 evt_1a2b3c4d\n\nOUTPUT:\n  `run` creates .runsift/runs/<run_id>/ for a live command.\n  `import` creates .runsift/cases/<case_id>/ for historical evidence.\n  Both contain summary.md plus traceable JSON evidence.\n  `context` stays local; `analyze` explicitly invokes a selected model adapter.\n  `cite` prints the exact bytes behind one evidence ID.\n\nRun `runsift help <COMMAND>` for options and examples."
+    long_about = "RunSift captures a program or test run, or imports complete historical logs when a problem cannot be reproduced. It extracts high-signal events into a compact local evidence bundle for developers, CI tools, and AI analysis.\n\n`run`, `import`, `inspect`, `context`, `cite`, and `mcp` stay local. Only the explicit `analyze` command invokes the model adapter you select. RunSift validates that model findings cite evidence from the generated context and never modifies source code or imported logs.",
+    after_help = "QUICK START:\n  runsift run -- ./build/unit_tests\n  runsift import --case-id field-4821 /var/log/app.log\n  runsift context .runsift/cases/field-4821 --token-budget 8000\n  runsift cite .runsift/cases/field-4821 evt_1a2b3c4d\n  runsift mcp --bundle .runsift/runs/run_20260802_1234\n\nOUTPUT:\n  `run` creates .runsift/runs/<run_id>/ for a live command.\n  `import` creates .runsift/cases/<case_id>/ for historical evidence.\n  Both contain summary.md plus traceable JSON evidence.\n  `context` stays local; `analyze` explicitly invokes a selected model adapter.\n  `cite` prints the exact bytes behind one evidence ID.\n  `mcp` serves read-only evidence and source tools over MCP stdio.\n\nRun `runsift help <COMMAND>` for options and examples."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -59,6 +59,20 @@ pub enum Command {
         after_help = "EXAMPLES:\n  Show the bytes behind one event:\n    runsift cite .runsift/runs/<run_id> evt_1a2b3c4d\n\n  Machine-readable citation for an agent or CI tool:\n    runsift cite .runsift/runs/<run_id> pat_9f8e7d6c --json\n\nEvidence IDs come from ai/context.json, events.jsonl, patterns.json, tests.json, diagnostics.json, or crash.json."
     )]
     Cite(CiteArgs),
+
+    #[command(
+        about = "Serve read-only evidence and source tools over MCP stdio",
+        long_about = "Run a Model Context Protocol server on stdin/stdout so an agent can query an evidence bundle and read the source files the failure points at.\n\nEvery tool is read-only: nothing is executed, no model is called, and no file is written. Exposed tools: bundle_overview, bundle_context, evidence_cite, evidence_search, code_read, code_grep.",
+        after_help = "EXAMPLES:\n  Serve one bundle to an MCP client:\n    runsift mcp --bundle .runsift/runs/run_20260802_1234\n\n  Let each tool call name its own bundle:\n    runsift mcp"
+    )]
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Default evidence bundle used when a tool call omits the bundle argument.
+    #[arg(long, value_name = "PATH")]
+    pub bundle: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -123,6 +137,34 @@ pub struct ImportArgs {
     #[arg(long = "log-profile", value_name = "PATH", help_heading = "PARSING")]
     pub log_profile: Option<PathBuf>,
 
+    /// Format of the imported log files.
+    #[arg(
+        long = "log-format",
+        value_enum,
+        default_value_t = LogFormat::Text,
+        value_name = "FORMAT",
+        help_heading = "PARSING"
+    )]
+    pub log_format: LogFormat,
+
+    /// Maximum events kept in the bundle; warnings and errors are kept first.
+    #[arg(
+        long,
+        default_value_t = 200_000,
+        value_name = "COUNT",
+        help_heading = "LIMITS"
+    )]
+    pub max_events: usize,
+
+    /// Maximum bytes read from each imported file.
+    #[arg(
+        long,
+        default_value_t = 67_108_864,
+        value_name = "BYTES",
+        help_heading = "LIMITS"
+    )]
+    pub max_log_bytes: u64,
+
     /// Existing CTest, GoogleTest, or JUnit XML report to attach.
     #[arg(
         long = "test-report",
@@ -170,6 +212,34 @@ pub struct RunArgs {
         help_heading = "EVIDENCE INPUTS"
     )]
     pub log_profile: Option<PathBuf>,
+
+    /// Format of --log files and captured output.
+    #[arg(
+        long = "log-format",
+        value_enum,
+        default_value_t = LogFormat::Text,
+        value_name = "FORMAT",
+        help_heading = "EVIDENCE INPUTS"
+    )]
+    pub log_format: LogFormat,
+
+    /// Maximum events kept in the bundle; warnings and errors are kept first.
+    #[arg(
+        long,
+        default_value_t = 200_000,
+        value_name = "COUNT",
+        help_heading = "LIMITS"
+    )]
+    pub max_events: usize,
+
+    /// Maximum bytes read from each log source.
+    #[arg(
+        long,
+        default_value_t = 67_108_864,
+        value_name = "BYTES",
+        help_heading = "LIMITS"
+    )]
+    pub max_log_bytes: u64,
 
     /// CTest or GoogleTest JUnit XML report generated by the wrapped command.
     #[arg(
@@ -357,6 +427,15 @@ pub struct CiteArgs {
     /// Print the citation as JSON instead of text.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    /// Plain text logs: a record starts at a timestamp, a level, or a non-continuation line.
+    #[default]
+    Text,
+    /// JSON lines: one JSON object per line; well-known keys become event fields.
+    JsonLines,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

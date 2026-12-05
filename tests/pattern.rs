@@ -33,6 +33,7 @@ fn stacktrace_does_not_split_the_error_pattern() {
             byte_end: 1,
             artifact_range: None,
         },
+        fields: Default::default(),
     };
     let patterns = pattern::aggregate(&[
         event("one", "[error] invalid length 18\n  at parser.cpp:42"),
