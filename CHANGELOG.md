@@ -77,6 +77,9 @@ all of it — without running a model by default.
 
 ## [0.8.0] - 2026-12-05
 
+> Note: the CI run for this tag fails on a lint that newer clippy versions added
+> (`unnecessary_sort_by`); the code fix shipped in `0.8.1`. Use `0.8.1` or newer.
+
 ### Added
 
 - Structured extraction of `key=value` and JSON-lines fields, including
