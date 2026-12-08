@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -38,6 +39,24 @@ pub struct Comparison {
     pub failing_events: CountChange,
     pub patterns: PatternChange,
     pub gaps: GapChange,
+    /// Present when the caller asked for a batch reconciliation with `--batch`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchComparison>,
+}
+
+/// Stage-count reconciliation for one batch, computed the same way
+/// `runsift inspect check-batch` computes it, once per bundle.
+#[derive(Debug, Serialize)]
+pub struct BatchComparison {
+    pub batch_id: String,
+    pub before_status: String,
+    pub after_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_difference: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_difference: Option<i64>,
+    pub before_missing_stages: Vec<String>,
+    pub after_missing_stages: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,7 +134,11 @@ struct Snapshot {
 pub fn run(args: CompareArgs) -> Result<i32> {
     let before = EvidenceBundle::load(&args.before)?;
     let after = EvidenceBundle::load(&args.after)?;
-    let comparison = compare(&before, &after);
+    let batch = match (&args.batch, &args.profile) {
+        (Some(batch_id), Some(profile)) => Some((batch_id.as_str(), profile.as_path())),
+        _ => None,
+    };
+    let comparison = compare_with_batch(&before, &after, batch)?;
 
     if args.json {
         crate::query::print_json(&serde_json::to_value(&comparison)?)?;
@@ -144,6 +167,22 @@ pub fn run(args: CompareArgs) -> Result<i32> {
 }
 
 pub fn compare(before: &EvidenceBundle, after: &EvidenceBundle) -> Comparison {
+    compare_with_batch(before, after, None)
+        .expect("comparing two loaded bundles without a batch profile cannot fail")
+}
+
+/// Compare two bundles, treating an optional batch reconciliation as the
+/// failure signal. A batch that only counts records — the documented "A17 lost
+/// 10 rows" case — has no error events, so comparing events alone would report
+/// `unchanged` while the run is fixed.
+pub fn compare_with_batch(
+    before: &EvidenceBundle,
+    after: &EvidenceBundle,
+    batch: Option<(&str, &Path)>,
+) -> Result<Comparison> {
+    let batch = batch
+        .map(|(batch_id, profile)| batch_comparison(before, after, batch_id, profile))
+        .transpose()?;
     let before_snapshot = snapshot(before);
     let after_snapshot = snapshot(after);
 
@@ -223,17 +262,23 @@ pub fn compare(before: &EvidenceBundle, after: &EvidenceBundle) -> Comparison {
 
     let before_score = score(&before_snapshot);
     let after_score = score(&after_snapshot);
-    let outcome = outcome(after_snapshot.summary.events, before_score, after_score);
-    let summary = sentence(
-        outcome,
-        &before_snapshot.summary,
-        &after_snapshot.summary,
-        &failed_tests,
-        appeared.len(),
-        disappeared.len(),
-    );
+    let (outcome, summary) = match &batch {
+        Some(batch) => batch_sentence(batch),
+        None => {
+            let outcome = outcome(after_snapshot.summary.events, before_score, after_score);
+            let summary = sentence(
+                outcome,
+                &before_snapshot.summary,
+                &after_snapshot.summary,
+                &failed_tests,
+                appeared.len(),
+                disappeared.len(),
+            );
+            (outcome, summary)
+        }
+    };
 
-    Comparison {
+    Ok(Comparison {
         protocol: COMPARISON_PROTOCOL,
         protocol_version: COMPARISON_PROTOCOL_VERSION,
         before: before_snapshot.summary,
@@ -263,6 +308,121 @@ pub fn compare(before: &EvidenceBundle, after: &EvidenceBundle) -> Comparison {
             changed,
         },
         gaps,
+        batch,
+    })
+}
+
+fn batch_comparison(
+    before: &EvidenceBundle,
+    after: &EvidenceBundle,
+    batch_id: &str,
+    profile: &Path,
+) -> Result<BatchComparison> {
+    let before_report =
+        crate::batch::check(before.events.iter().cloned().map(Ok), batch_id, profile)?;
+    let after_report =
+        crate::batch::check(after.events.iter().cloned().map(Ok), batch_id, profile)?;
+    Ok(BatchComparison {
+        batch_id: batch_id.to_owned(),
+        before_status: text(&before_report, "status"),
+        after_status: text(&after_report, "status"),
+        before_difference: difference(&before_report),
+        after_difference: difference(&after_report),
+        before_missing_stages: stages(&before_report),
+        after_missing_stages: stages(&after_report),
+    })
+}
+
+fn text(report: &serde_json::Value, key: &str) -> String {
+    report
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn difference(report: &serde_json::Value) -> Option<i64> {
+    report.get("first_difference")?.get("difference")?.as_i64()
+}
+
+fn stages(report: &serde_json::Value) -> Vec<String> {
+    report
+        .get("missing_stages")
+        .and_then(serde_json::Value::as_array)
+        .map(|stages| {
+            stages
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A shortfall is only "resolved" when the after bundle can actually reconcile
+/// the batch; a bundle that lost the confirming line must not be scored as a
+/// fix, which is exactly the A17 failure mode.
+fn batch_sentence(batch: &BatchComparison) -> (&'static str, String) {
+    let difference = |value: Option<i64>| match value {
+        Some(value) => format!("{value} record(s)"),
+        None => "no shortfall".to_owned(),
+    };
+    match (batch.before_status.as_str(), batch.after_status.as_str()) {
+        ("difference", "balanced") => (
+            "resolved",
+            format!(
+                "Batch `{}` reconciles: the {} shortfall is gone",
+                batch.batch_id,
+                difference(batch.before_difference)
+            ),
+        ),
+        ("balanced", "difference") => (
+            "regressed",
+            format!(
+                "Batch `{}` no longer reconciles: {} shortfall in the second run",
+                batch.batch_id,
+                difference(batch.after_difference)
+            ),
+        ),
+        ("difference", "difference") => {
+            let before = batch.before_difference.unwrap_or(0);
+            let after = batch.after_difference.unwrap_or(0);
+            let outcome = if after < before {
+                "improved"
+            } else if after > before {
+                "worsened"
+            } else {
+                "unchanged"
+            };
+            (
+                outcome,
+                format!(
+                    "Batch `{}` still does not reconcile: {} → {} shortfall",
+                    batch.batch_id,
+                    difference(batch.before_difference),
+                    difference(batch.after_difference)
+                ),
+            )
+        }
+        _ => (
+            "indeterminate",
+            format!(
+                "Batch `{}` cannot be compared: before `{}`{} and after `{}`{} — a missing stage is missing evidence, not a fix",
+                batch.batch_id,
+                batch.before_status,
+                missing(&batch.before_missing_stages),
+                batch.after_status,
+                missing(&batch.after_missing_stages)
+            ),
+        ),
+    }
+}
+
+fn missing(stages: &[String]) -> String {
+    if stages.is_empty() {
+        String::new()
+    } else {
+        format!(" (missing {})", stages.join(", "))
     }
 }
 
@@ -429,6 +589,18 @@ pub fn render(comparison: &Comparison) -> String {
         comparison.failed_tests.before,
         comparison.failed_tests.after
     ));
+    if let Some(batch) = &comparison.batch {
+        out.push_str(&format!(
+            "\n## Batch `{}`\n\n- before: `{}`{} — shortfall {}\n- after: `{}`{} — shortfall {}\n",
+            batch.batch_id,
+            batch.before_status,
+            missing(&batch.before_missing_stages),
+            code64(batch.before_difference),
+            batch.after_status,
+            missing(&batch.after_missing_stages),
+            code64(batch.after_difference)
+        ));
+    }
     for name in &comparison.failed_tests.fixed {
         out.push_str(&format!("- fixed test: {name}\n"));
     }
@@ -464,6 +636,12 @@ pub fn render(comparison: &Comparison) -> String {
     }
     out.push_str("\nRun `runsift card` on either bundle for the full diagnosis card.\n");
     out
+}
+
+fn code64(value: Option<i64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_owned())
 }
 
 fn code(value: Option<i32>) -> String {

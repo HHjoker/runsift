@@ -369,6 +369,9 @@ failure.
 runsift compare .runsift/runs/<before> .runsift/runs/<after>
 runsift compare before/ after/ --json
 runsift compare before/ after/ -o comparison.md
+
+# a batch that only counts records has no error event: reconcile it explicitly
+runsift compare before/ after/ --batch A17 --profile examples/batch-profile.json
 ```
 
 The comparison is evidence-only: both bundles must already exist, and no
@@ -665,6 +668,15 @@ The parsing and template behavior is measured against
 [LogHub](https://github.com/logpai/loghub) samples; the method, results, and the
 remaining gaps are in
 [docs/loghub-eval.zh-CN.md](docs/loghub-eval.zh-CN.md).
+
+Evidence selection is measured separately on
+[LogChunks](https://github.com/au6677415-svg/LogChunks_RCA): 96 real CI failures
+whose logs carry a human-labelled snippet explaining the failure. Within the same
+byte budget RunSift's evidence covers 0.336 of those snippets against 0.227 for a
+recency-blind keyword-line search, and 0.455 for a contiguous-segment baseline —
+snippets are contiguous output, and that is the gap the measurements point at.
+The method and numbers are in
+[docs/logchunks-eval.zh-CN.md](docs/logchunks-eval.zh-CN.md).
 
 ### JSON-lines logs
 

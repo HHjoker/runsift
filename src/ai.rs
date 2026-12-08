@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -747,20 +747,46 @@ fn candidates(bundle: &EvidenceBundle) -> Vec<Candidate> {
         ));
     }
 
-    for pattern in bundle.patterns.iter().take(200) {
+    // Patterns are grouped by a normalized template, so their text is *not* the
+    // log line it came from: numbers are folded into `<num>`. Cite the
+    // representative event instead, so the most frequent failures still arrive
+    // as exact bytes an agent can verify and search for.
+    let by_id: HashMap<&str, &Event> = bundle
+        .events
+        .iter()
+        .map(|event| (event.event_id.as_str(), event))
+        .collect();
+    for pattern in bundle.patterns.iter().take(80) {
         let keyword_priority = u16::from(crate::logs::is_key_message(&pattern.template)) * 15;
-        let priority = 60 + u16::from(pattern.severity.priority()) * 5 + keyword_priority;
-        output.push(candidate(
-            pattern.pattern_id.clone(),
-            "event_pattern",
-            priority,
-            format!(
-                "{:?} pattern observed {} times: {}",
-                pattern.severity, pattern.count, pattern.template
+        let priority = 50 + u16::from(pattern.severity.priority()) * 5 + keyword_priority;
+        let representative = pattern
+            .representative_event_ids
+            .first()
+            .and_then(|id| by_id.get(id.as_str()).copied());
+        output.push(match representative {
+            Some(event) => candidate(
+                event.event_id.clone(),
+                "event",
+                priority,
+                truncate(&event.message, 1_200),
+                format!(
+                    "{}:{}-{}",
+                    event.evidence.artifact, event.evidence.byte_start, event.evidence.byte_end
+                ),
+                pattern.representative_event_ids.clone(),
             ),
-            "patterns.json".to_owned(),
-            pattern.representative_event_ids.clone(),
-        ));
+            None => candidate(
+                pattern.pattern_id.clone(),
+                "event_pattern",
+                priority,
+                format!(
+                    "{:?} pattern observed {} times: {}",
+                    pattern.severity, pattern.count, pattern.template
+                ),
+                "patterns.json".to_owned(),
+                pattern.representative_event_ids.clone(),
+            ),
+        });
     }
 
     let mut key_events = bundle
@@ -786,15 +812,74 @@ fn candidates(bundle: &EvidenceBundle) -> Vec<Candidate> {
         output.push(candidate(
             event.event_id.clone(),
             "event",
-            55 + u16::from(event.severity.priority()) * 5
-                + u16::from(crate::logs::is_key_message(&event.message)) * 15,
-            truncate(&event.message, 4_000),
+            90 + u16::from(event.severity.priority()) * 5
+                + u16::from(crate::logs::is_key_message(&event.message)) * 10,
+            truncate(&event.message, 1_200),
             format!(
                 "{}:{}-{}",
                 event.evidence.artifact, event.evidence.byte_start, event.evidence.byte_end
             ),
             Vec::new(),
         ));
+    }
+
+    // A failure rarely explains itself on one line: the test output that failed,
+    // the retry immediately before the give-up, the last progress line. Rank the
+    // events just before each failure next, so a budget-limited context keeps a
+    // window instead of isolated lines.
+    let mut per_artifact: HashMap<&str, Vec<&Event>> = HashMap::new();
+    for event in &bundle.events {
+        per_artifact
+            .entry(event.evidence.artifact.as_str())
+            .or_default()
+            .push(event);
+    }
+    for events in per_artifact.values_mut() {
+        events.sort_by(|left, right| {
+            left.evidence
+                .byte_start
+                .cmp(&right.evidence.byte_start)
+                .then_with(|| left.event_id.cmp(&right.event_id))
+        });
+    }
+    let mut anchors = key_events_snapshot(bundle);
+    anchors.sort_by(|left, right| {
+        right
+            .severity
+            .priority()
+            .cmp(&left.severity.priority())
+            .then_with(|| {
+                crate::logs::is_key_message(&right.message)
+                    .cmp(&crate::logs::is_key_message(&left.message))
+            })
+            .then_with(|| left.event_id.cmp(&right.event_id))
+    });
+    for anchor in anchors.into_iter().take(20) {
+        let Some(events) = per_artifact.get(anchor.evidence.artifact.as_str()) else {
+            continue;
+        };
+        let Some(index) = events
+            .iter()
+            .position(|event| event.event_id == anchor.event_id)
+        else {
+            continue;
+        };
+        let anchor_priority = 90
+            + u16::from(anchor.severity.priority()) * 5
+            + u16::from(crate::logs::is_key_message(&anchor.message)) * 10;
+        for (depth, event) in events[..index].iter().rev().take(6).enumerate() {
+            output.push(candidate(
+                event.event_id.clone(),
+                "event",
+                anchor_priority.saturating_sub(1 + depth as u16),
+                truncate(&event.message, 1_200),
+                format!(
+                    "{}:{}-{}",
+                    event.evidence.artifact, event.evidence.byte_start, event.evidence.byte_end
+                ),
+                Vec::new(),
+            ));
+        }
     }
     output.sort_by(|left, right| {
         right
@@ -806,6 +891,17 @@ fn candidates(bundle: &EvidenceBundle) -> Vec<Candidate> {
     let mut seen = HashSet::new();
     output.retain(|candidate| seen.insert(candidate.evidence.evidence_id.clone()));
     output
+}
+
+fn key_events_snapshot(bundle: &EvidenceBundle) -> Vec<&Event> {
+    bundle
+        .events
+        .iter()
+        .filter(|event| {
+            event.severity.priority() >= Severity::Warn.priority()
+                || crate::logs::is_key_message(&event.message)
+        })
+        .collect()
 }
 
 fn candidate(

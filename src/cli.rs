@@ -568,6 +568,14 @@ pub struct CompareArgs {
     /// The bundle captured after the fix.
     pub after: PathBuf,
 
+    /// Reconcile this batch ID in both bundles and compare its stage counts.
+    #[arg(long, value_name = "ID", requires = "profile", help_heading = "BATCH")]
+    pub batch: Option<String>,
+
+    /// Batch profile that names the stages; required with --batch.
+    #[arg(long, value_name = "PATH", requires = "batch", help_heading = "BATCH")]
+    pub profile: Option<PathBuf>,
+
     /// Print JSON instead of Markdown.
     #[arg(long, help_heading = "OUTPUT")]
     pub json: bool,

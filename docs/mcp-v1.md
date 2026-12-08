@@ -59,7 +59,10 @@ runsift mcp --bundle .runsift/runs/<run_id>
   failure.
 - `evidence_compare` is evidence-only: it never re-runs either command, so it
   cannot fake a fix. Its outcome is a statement about captured evidence, not a
-  test verdict.
+  test verdict. Batch reconciliation (`compare --batch`) is a CLI-only option:
+  the server does not take a profile path, so an agent comparing count-only
+  batches calls `inspect check-batch` through `evidence_query`'s sibling
+  workflow or asks the person to run the CLI.
 - `code_read` and `code_grep` are the "code binding" half of the loop: stack
   frames already carry `file:line`, and these tools let the agent verify the
   claim against the source revision recorded in the bundle.

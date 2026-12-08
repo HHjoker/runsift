@@ -19,6 +19,31 @@ RunSift release that writes evidence schema `2` or newer. Both are loaded with
 the same reader as `context`/`card`, so a schema mismatch is an error instead of
 a silent empty comparison.
 
+## Batch reconciliation
+
+A batch that only counts records — the documented "A17 lost 10 rows" case — has
+no error event, so comparing events alone reports `unchanged` while the run is
+fixed. Pass the batch ID and the same stage profile `inspect check-batch` uses:
+
+```bash
+runsift compare before/ after/ --batch A17 --profile examples/batch-profile.json
+```
+
+The comparison then adds a `batch` block and derives `outcome` from the stage
+reconciliation instead of the event diff:
+
+| before status | after status | outcome |
+|---|---|---|
+| `difference` | `balanced` | `resolved` |
+| `balanced` | `difference` | `regressed` |
+| `difference` | `difference` | `improved` / `worsened` / `unchanged` by shortfall size |
+| either side `insufficient_evidence` | — | `indeterminate` |
+
+`insufficient_evidence` means a stage the profile requires was never observed. A
+bundle that lost its confirming line is missing evidence, not a fix, so it is
+never scored as `resolved`. Without `--batch` the block is omitted and the
+comparison keeps its event-only meaning.
+
 ## Output
 
 ```json
@@ -43,7 +68,15 @@ a silent empty comparison.
     "disappeared": [ { "template": "acquire timeout", "severity": "error" } ],
     "changed": [ { "template": "retry <num>", "severity": "warn", "before": 8, "after": 0 } ]
   },
-  "gaps": { "resolved": ["missing_tests"], "introduced": [] }
+  "gaps": { "resolved": ["missing_tests"], "introduced": [] },
+  "batch": {
+    "batch_id": "A17",
+    "before_status": "difference",
+    "after_status": "balanced",
+    "before_difference": 10,
+    "before_missing_stages": [],
+    "after_missing_stages": []
+  }
 }
 ```
 

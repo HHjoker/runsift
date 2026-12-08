@@ -6,6 +6,47 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html) for the CLI
 and on-disk formats. See [docs/protocols.md](docs/protocols.md) for what the
 `1.x` stability promise covers.
 
+## [1.2.0] - 2026-12-08
+
+Evidence selection and `runsift compare` gained what an external evaluation
+found missing. The evaluation used [LogChunks](https://github.com/au6677415-svg/LogChunks_RCA)
+(96 real CI failures with human-labelled snippets) and the repository's own A17
+shortfall case; the numbers are in
+[docs/logchunks-eval.zh-CN.md](docs/logchunks-eval.zh-CN.md). No on-disk format
+broke: evidence schema `5`, context protocol `3`, analysis `1`, comparison `1`,
+and MCP v1 are unchanged; `comparison` only gained an optional `batch` object.
+
+### Fixed
+
+- Pattern evidence now carries the **original bytes and message of a
+  representative event** instead of the normalized template. A template folds
+  `order_id=4821` into `<num>`, so its text could never match the log line it
+  summarized; the evidence also cites bytes that resolve back to
+  `events.jsonl`. On the LogChunks set this moved within-budget snippet coverage
+  from 0.245 to 0.336 against a keyword-line baseline of 0.227.
+- Events carrying failure keywords rank above pattern summaries, and each
+  failure anchor contributes up to six preceding events, so the lines explaining
+  a failure are selected instead of an isolated error line.
+- Evidence content is truncated at 1,200 characters instead of 4,000, fitting
+  more evidence into the same token budget.
+
+### Added
+
+- `runsift compare --batch <ID> --profile <PATH>`: reconciles a batch in both
+  bundles through the batch profile and decides the outcome from the stage
+  counts. A reconciling shortfall before and none after is `resolved`, the
+  reverse is `regressed`, and a missing confirming stage on either side is
+  `indeterminate` — a gap in the evidence is not a fix. Without `--batch` a
+  count-only failure still compares as `unchanged`.
+- `tests/a17.rs`: the five A17 acceptance cases (complete, missing
+  confirmation, fixed, incomplete fix, no batch profile) as integration tests.
+- `tests/selection.rs`: evidence selection keeps verbatim failure lines, the
+  lines right before a failure, and failure text in logs with no severity
+  column.
+- `examples/logchunks-fetch.sh` and `examples/logchunks-eval.py`: fetch the
+  LogChunks data and reproduce the evaluation, including keyword-line and
+  contiguous-segment baselines within the same byte budget.
+
 ## [1.1.0] - 2026-12-08
 
 Template normalization and timestamp parsing improved after evaluating RunSift on

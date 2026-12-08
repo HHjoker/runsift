@@ -394,12 +394,16 @@ runsift card .runsift/runs/<run_id> --baseline .runsift/runs/<last_good_run>
 runsift compare .runsift/runs/<before> .runsift/runs/<after>
 runsift compare before/ after/ --json
 runsift compare before/ after/ -o comparison.md
+
+# 只做计数的批次没有 error 事件，需要显式对账
+runsift compare before/ after/ --batch A17 --profile examples/batch-profile.json
 ```
 
 对比只做证据比对：两个诊断包必须已经存在，不会重跑命令。输出结论（`resolved`、
 `improved`、`unchanged`、`worsened`、`regressed`，after 没采到事件时为
 `indeterminate`）、退出码变化、修好或弄坏的失败测试、失败事件数变化、出现/消失/数量
-变化的模式，以及关闭或新增的证据缺口。JSON 输出使用 `runsift.comparison` 协议版本
+变化的模式，以及关闭或新增的证据缺口。加 `--batch` 时结论来自阶段对账：缺阶段一律报
+`indeterminate`，不会当成修好了。JSON 输出使用 `runsift.comparison` 协议版本
 `1`（见 [docs/compare-v1.md](docs/compare-v1.md)）。
 
 ### 在本地生成 AI 上下文
@@ -662,6 +666,12 @@ RunSift 当前使用启发式解析，支持常见的 spdlog 风格：
 
 解析与模板行为有外部数据集验收：[LogHub](https://github.com/logpai/loghub) 样本上的
 方法、结果与剩余缺口见 [docs/loghub-eval.zh-CN.md](docs/loghub-eval.zh-CN.md)。
+
+证据选择另有外部验收：在 [LogChunks](https://github.com/au6677415-svg/LogChunks_RCA)
+的 96 个真实 CI 失败上（每份日志都带人工标注的失败说明片段），同等字节预算下
+RunSift 的证据覆盖了其中 0.336，按关键字取行是 0.227，连续片段基线是 0.455——标注
+片段本身是成段输出，这正是测量暴露的缺口。方法与数字见
+[docs/logchunks-eval.zh-CN.md](docs/logchunks-eval.zh-CN.md)。
 
 ### JSON-lines 日志
 

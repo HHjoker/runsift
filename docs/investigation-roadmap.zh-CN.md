@@ -29,6 +29,9 @@ runsift investigate .runsift/cases/batch-demo --question 'A17 的差额出现在
 本地适配器每轮从 stdin 接收调查 JSON，通过 stdout 返回一个动作。
 完整样例应定位到 queued 与 confirmed 之间的 10 条差额。
 删去最终计数应报告缺失阶段，冲突计数应保留两份证据并报告不足。
+`runsift compare <before> <after> --batch A17 --profile …` 把同一份对账同时跑在两
+个包上：前有差额、后平衡判 `resolved`；任一侧缺阶段判 `indeterminate`，不会当成
+修好（`tests/a17.rs` 固定了这三种结果）。
 现有集成测试使用模拟适配器。后续用真实模型对比直接读文件、
 单次分析和多轮调查，记录定位准确性、引用可复核性、缺证据时的误判
 以及人工补充步骤。大文件流式导入与资源基准仍待实现。
