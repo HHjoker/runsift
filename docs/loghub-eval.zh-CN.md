@@ -35,16 +35,21 @@ cargo build --release
 
 | 数据集 | verdict | 时间戳 | pattern | 真值模板 | 锚点 | 主要缺口 |
 |---|---|---|---|---|---|---|
-| Apache | weak | 2000/2000 | **6** | 6 | 无 | no_entity_key、unattributed_failures |
-| HDFS | weak | 2000/2000 | 22 | 14 | 无 | no_entity_key、unattributed_failures |
-| Zookeeper | weak | 2000/2000 | 60 | 50 | `myid=1`（错） | partial_entity_coverage、log_silence、non_monotonic_timestamps |
-| Windows | weak | 2000/2000 | 74 | 50 | 无 | no_entity_key、unattributed_failures |
+| Apache | weak | 2000/2000 | **6** | 6 | 无 | no_entity_key、log_silence、non_monotonic_timestamps、unattributed_failures |
+| HDFS | weak | 2000/2000 | 22 | 14 | 无 | no_entity_key |
+| Zookeeper | weak | 2000/2000 | 60 | 50 | `myid=1`（错） | partial_entity_coverage、object_has_no_failures、log_silence、non_monotonic_timestamps、unattributed_failures |
+| Windows | weak | 2000/2000 | 74 | 50 | 无 | no_entity_key |
 | Linux | partial | 0/2000 | 142 | 118 | `user=root`（错） | missing_timestamps、unstructured_lines |
-| Mac | weak | 0/2000 | 573 | 341 | `productID=…`（错） | missing_timestamps、partial_entity_coverage |
-| BGL | weak | 0/2000 | 461 | 120 | 无 | missing_timestamps、no_entity_key |
-| OpenSSH | partial | 0/2000 | 187 | 27 | `user=root`（错） | missing_timestamps、object_has_no_failures |
+| Mac | weak | 0/2000 | 573 | 341 | `productID=…`（错） | missing_timestamps、partial_entity_coverage、object_has_no_failures、unattributed_failures |
+| BGL | weak | 0/2000 | 461 | 120 | 无 | missing_timestamps、no_entity_key、unattributed_failures |
+| OpenSSH | partial | 0/2000 | 187 | 27 | `user=root`（错） | missing_timestamps、object_has_no_failures、unattributed_failures |
 
-「锚点」列里标「错」的，是启发式把 `myid=1`、`user=root` 这类配置/账号当成了失败对象——这正是下面第一条结论。
+「锚点」列里标「错」的，是启发式把 `myid=1`、`user=root` 这类配置/账号当成了失败对象——这正是下面第三条结论。
+
+两处值得单独说的观察：
+
+- **Apache** 样本解析出时间戳之后出现了 `non_monotonic_timestamps` 与 `log_silence`：这份错误日志本身就有乱序行和 30 秒以上的空档。RunSift 把它们报告出来，而不是按时间戳重排后假装连续——乱序恰恰是「日志本身的完整性问题」，应该被看见。
+- **HDFS** 的失败行是 `WARN … Got exception while serving blk_…`，没有 ERROR 级别，所以 `first_cause` 为空。这不是缺陷而是语义：判定「一个块操作是否异常」需要基线（正常运行的 pattern 集合），这正是 `runsift compare` / `--baseline` 存在的理由；没有基线时卡片不该假装知道首因。
 
 ## 结论
 
