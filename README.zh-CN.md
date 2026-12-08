@@ -655,8 +655,13 @@ RunSift 当前使用启发式解析，支持常见的 spdlog 风格：
 ```
 
 带显式时区的时间会统一转换为 UTC。常见的无时区写法（`%Y-%m-%d %H:%M:%S%.f`、
-`%Y-%m-%dT%H:%M:%S%.f`、`%Y/%m/%d %H:%M:%S%.f`）按 UTC 解析并明确标注；RunSift
-不会猜测未知偏移。
+`%Y-%m-%dT%H:%M:%S%.f`、`%Y/%m/%d %H:%M:%S%.f`、Apache 的
+`[Sun Dec 04 04:47:44 2005]`、Hadoop/C 工具的紧凑头 `YYMMDD HHMMSS`）按 UTC 解析
+并明确标注；RunSift 不会猜测未知偏移。完全不含年份的 syslog 头、以及把 epoch 放在
+行中间的 BGL，会被如实记为 `missing_timestamps`，而不是补一个猜出来的年份。
+
+解析与模板行为有外部数据集验收：[LogHub](https://github.com/logpai/loghub) 样本上的
+方法、结果与剩余缺口见 [docs/loghub-eval.zh-CN.md](docs/loghub-eval.zh-CN.md)。
 
 ### JSON-lines 日志
 

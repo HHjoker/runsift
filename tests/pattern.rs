@@ -43,3 +43,25 @@ fn stacktrace_does_not_split_the_error_pattern() {
     assert_eq!(patterns.len(), 1);
     assert_eq!(patterns[0].count, 2);
 }
+
+#[test]
+fn folds_identifiers_and_wall_clock_dates() {
+    // The word boundary used to leave `blk_-6952295868487656571` untouched,
+    // which split one HDFS message into hundreds of templates.
+    assert_eq!(
+        pattern::normalize(
+            "Received block blk_-6952295868487656571 of size 67108864 from /10.0.0.1"
+        ),
+        "Received block blk_<num> of size <num> from /<ip>"
+    );
+    assert_eq!(
+        pattern::normalize(
+            "[Sun Dec 04 04:47:44 2005] [error] mod_jk child workerEnv in error state 6"
+        ),
+        "[<timestamp>] [error] mod_jk child workerEnv in error state <num>"
+    );
+    assert_eq!(
+        pattern::normalize("Jun 14 15:16:01 combo sshd(pam_unix)[19939]: authentication failure"),
+        "<timestamp> combo sshd(pam_unix)[<num>]: authentication failure"
+    );
+}

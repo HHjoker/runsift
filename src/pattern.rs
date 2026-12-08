@@ -22,7 +22,20 @@ static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b0x[0-9a-f]+\b"
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     // A unit suffix belongs to the measurement (`5s`, `12ms`), otherwise every
     // duration becomes a template of its own.
-    Regex::new(r"\b(?:\d+\.\d+|\d+)(?:ns|us|µs|ms|s|m|h|kb|mb|gb|kib|mib|gib|b)?\b").unwrap()
+    //
+    // No word boundary: a digit run inside an identifier is still a value
+    // (`blk_38865049064139660`, `R02-M1-N0`). With `\b` those identifiers kept
+    // their digits and a 2k-line HDFS log reported 1131 templates instead of 14.
+    Regex::new(r"(?:-?\d+\.\d+|-?\d+)(?:ns|us|µs|ms|s|m|h|kb|mb|gb|kib|mib|gib|b)?").unwrap()
+});
+/// `Sun Dec 04 04:47:44 2005` and `Jun 14 15:16:01`: syslog and Apache print
+/// the zone-free wall clock this way. Without folding the date the same message
+/// becomes one template per minute and per weekday.
+static WALL_CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:(?:mon|tue|wed|thu|fri|sat|sun)\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:\s+\d{4})?\b",
+    )
+    .unwrap()
 });
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap());
 
@@ -101,6 +114,7 @@ pub fn normalize_with_fields(message: &str, fields: &BTreeMap<String, String>) -
         collapsed = replace_token(&collapsed, field_value, &format!("<{key}>"));
     }
     let value = TIMESTAMP.replace_all(&collapsed, "<timestamp>");
+    let value = WALL_CLOCK.replace_all(&value, "<timestamp>");
     let value = UUID.replace_all(&value, "<uuid>");
     let value = IPV4.replace_all(&value, "<ip>");
     let value = HEX.replace_all(&value, "<hex>");

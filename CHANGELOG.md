@@ -6,6 +6,35 @@ follows [semantic versioning](https://semver.org/spec/v2.0.0.html) for the CLI
 and on-disk formats. See [docs/protocols.md](docs/protocols.md) for what the
 `1.x` stability promise covers.
 
+## [1.1.0] - 2026-12-08
+
+Template normalization and timestamp parsing improved after evaluating RunSift on
+[LogHub](https://github.com/logpai/loghub) samples; see
+[docs/loghub-eval.zh-CN.md](docs/loghub-eval.zh-CN.md) for the measurements. No
+on-disk format changed: evidence schema `5`, context protocol `3`, analysis `1`,
+comparison `1`, and MCP v1 are unchanged.
+
+### Fixed
+
+- Patterns no longer keep a digit run inside an identifier (`blk_-6952295868487656571`,
+  `R02-M1-N0`) or a signed number (`-1`) as part of the template. On the 2,000-line
+  LogHub HDFS sample this dropped the pattern count from 1,131 to 22 against 14
+  ground-truth templates; BGL went from 1,831 to 461 against 120, and Windows from
+  951 to 74 against 50.
+- Syslog and Apache wall-clock headers (`Jun 14 15:16:01`,
+  `[Sun Dec 04 04:47:44 2005]`) are folded into `<timestamp>` when normalizing a
+  message, instead of giving one template per minute.
+
+### Added
+
+- Parses Apache error-log timestamps (`[Sun Dec 04 04:47:44 2005]`) and compact
+  Hadoop/C timestamps (`081109 203615 148`, read as `YYMMDD HHMMSS`). Logs whose
+  header has no year (syslog) or puts the epoch mid-line (BGL) are still reported
+  as `missing_timestamps` rather than given a guessed year.
+- `examples/loghub-eval.sh`: imports a directory of labelled log samples and
+  prints a TSV of verdict, timestamps, pattern count, ground-truth template count,
+  anchor, first cause, and gaps.
+
 ## [1.0.0] - 2026-12-05
 
 The first complete release: capture or import a failure, turn it into

@@ -17,6 +17,14 @@ use crate::model::{
 use crate::profile::LogProfile;
 use crate::redact;
 
+/// `[Sun Dec 04 04:47:44 2005]` — Apache's error log and many proxies.
+static APACHE_TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[(?P<value>[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4})\]")
+        .unwrap()
+});
+/// `081109 203615 148` — Hadoop and other C tools print MMDDYY HHMMSS msec.
+static COMPACT_TIMESTAMP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?P<date>\d{6}) (?P<time>\d{6}) \d+\b").unwrap());
 static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^\[?(?P<value>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
@@ -916,6 +924,30 @@ fn is_continuation(line: &str) -> bool {
 }
 
 fn extract_timestamp(message: &str) -> Option<DateTime<Utc>> {
+    if let Some(captures) = APACHE_TIMESTAMP.captures(message) {
+        if let Some(value) = captures.name("value") {
+            if let Ok(parsed) =
+                chrono::NaiveDateTime::parse_from_str(value.as_str(), "%a %b %d %H:%M:%S %Y")
+            {
+                return Some(parsed.and_utc());
+            }
+        }
+    }
+    if let Some(captures) = COMPACT_TIMESTAMP.captures(message) {
+        let date = captures
+            .name("date")
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        let time = captures
+            .name("time")
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        if let Ok(parsed) =
+            chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%y%m%d %H%M%S")
+        {
+            return plausible(parsed.and_utc());
+        }
+    }
     let value = TIMESTAMP
         .captures(message)?
         .name("value")?

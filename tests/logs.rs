@@ -233,3 +233,32 @@ fn parses_offsetless_timestamps_as_utc() {
         "2026-08-02T10:00:00.200+00:00"
     );
 }
+
+#[test]
+fn parses_apache_and_hadoop_timestamp_headers() {
+    let input = "[Sun Dec 04 04:47:44 2005] [error] mod_jk child workerEnv in error state 6\n\
+081109 203615 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_1 terminating\n";
+    let events = logs::parse_events(
+        "legacy.log".as_ref(),
+        "logs/legacy.log",
+        100,
+        input,
+        Utc::now(),
+        None,
+        LogFormat::Text,
+        true,
+        &context(),
+    );
+
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0].timestamp.map(|value| value.to_rfc3339()),
+        Some("2005-12-04T04:47:44+00:00".to_owned())
+    );
+    assert_eq!(events[0].severity, Severity::Error);
+    assert_eq!(
+        events[1].timestamp.map(|value| value.to_rfc3339()),
+        Some("2008-11-09T20:36:15+00:00".to_owned())
+    );
+    assert_eq!(events[1].severity, Severity::Info);
+}

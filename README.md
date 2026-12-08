@@ -654,9 +654,17 @@ timestamp | level | thread ID | module or logger | message
 ```
 
 Timestamps with an explicit timezone are normalized to UTC. Common
-timezone-less layouts (`%Y-%m-%d %H:%M:%S%.f`, `%Y-%m-%dT%H:%M:%S%.f`, and
-`%Y/%m/%d %H:%M:%S%.f`) are interpreted as UTC and marked as such; RunSift never
-guesses an unknown offset.
+timezone-less layouts (`%Y-%m-%d %H:%M:%S%.f`, `%Y-%m-%dT%H:%M:%S%.f`,
+`%Y/%m/%d %H:%M:%S%.f`, Apache's `[Sun Dec 04 04:47:44 2005]`, and the compact
+`YYMMDD HHMMSS` header Hadoop and C tools print) are interpreted as UTC and
+marked as such; RunSift never guesses an unknown offset. Logs whose header has
+no year at all (syslog) or keeps the epoch mid-line (BGL) are reported under
+`missing_timestamps` instead of being given a guessed year.
+
+The parsing and template behavior is measured against
+[LogHub](https://github.com/logpai/loghub) samples; the method, results, and the
+remaining gaps are in
+[docs/loghub-eval.zh-CN.md](docs/loghub-eval.zh-CN.md).
 
 ### JSON-lines logs
 
